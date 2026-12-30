@@ -43,8 +43,17 @@ class Catalog:
                 id INTEGER PRIMARY KEY, seen TEXT DEFAULT CURRENT_TIMESTAMP);
             """)
             columns={r[1] for r in db.execute("PRAGMA table_info(movies)")}
-            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''")):
+            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''"),("media_unique_id","TEXT DEFAULT ''")):
                 if name not in columns: db.execute(f"ALTER TABLE movies ADD COLUMN {name} {definition}")
+
+    def duplicate(self,media):
+        with self.db() as db:
+            uid=media.get("file_unique_id","")
+            return db.execute("SELECT code,title FROM movies WHERE payload=? OR (media_unique_id!='' AND media_unique_id=?) LIMIT 1",(media["file_id"],uid)).fetchone()
+
+    def set_unique(self,code,media):
+        if media.get("file_unique_id"):
+            with self.db() as db:db.execute("UPDATE movies SET media_unique_id=? WHERE code=?",(media["file_unique_id"],code))
 
     def update_metadata(self,code,title,year,genre,state="verified",source=""):
         with self.db() as db:
@@ -226,7 +235,7 @@ def admin_menu():
                      ["📊 Statistika","⚙️ Majburiy kanal"],
                      ["📢 Ommaviy xabar","🗑 Kino o‘chirish"],
                      ["🎞 Treyler yasash","✍️ Murojaatga javob"],
-                     ["🎭 Janrlar"],
+                     ["🎭 Janrlar","🛠 Navbat"],
                      ["🏠 Bosh menyu"]])
 
 
@@ -448,6 +457,11 @@ class Bot:
                     self.office_users.add(uid)
                     return self.prompt(uid,chat,"reply",f"✍️ Murojaat #{ticket} uchun javob yozing.",ticket)
                 return self.office(chat,uid,"Murojaat topilmadi yoki javob berilgan.")
+            if admin and re.fullmatch(r"(retry|cancel)_[0-9]{5,8}",arg):
+                action,code=arg.split("_",1)
+                if not self.auto_trailer:return self.office(chat,uid,"Treyler xizmati sozlanmagan.")
+                ok=self.auto_trailer.retry(code) if action=="retry" else self.auto_trailer.cancel(code)
+                return self.office(chat,uid,("✅ Navbatga qaytarildi." if action=="retry" else "✅ Treyler bekor qilindi.") if ok else "Bu holatda amal mumkin emas. Instagramga yuborilgan post takrorlanmaydi.")
             if admin and re.fullmatch(r"film_[0-9]{5,8}",arg):
                 code=arg[5:]
                 item=self.catalog.get(code)
@@ -474,6 +488,9 @@ class Bot:
             return self.office(chat,uid,"Bekor qilindi.") if admin and uid in self.office_users else self.home(chat,uid,"Bekor qilindi.")
         mode,value=self.pending.get(uid,("",""))
         if admin and uid in self.office_users:
+            if txt=="🛠 Navbat":
+                if not self.auto_trailer:return self.office(chat,uid,"Treyler xizmati sozlanmagan.")
+                return self.auto_trailer.list_jobs(chat)
             if txt=="🎭 Janrlar":
                 self.pending[uid]=("genre_list","")
                 return self.say(chat,"🎭 Kino janrini tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
@@ -614,12 +631,17 @@ class Bot:
                 media=msg[kind]
                 if kind=="document" and not media.get("mime_type","").startswith("video/"):
                     return self.say(chat,"Faqat video fayl yuboring.")
+                duplicate=self.catalog.duplicate(media)
+                if duplicate:
+                    self.pending.pop(uid,None)
+                    return self.office(chat,uid,f"⚠️ Bu video avval qo‘shilgan. Kino kodi: {duplicate['code']}. Takroran post qilinmaydi.")
                 hint=title[:200]
                 if not title and self.auto_trailer is not None: title="Aniqlanmoqda"
                 try:
                     code=self.catalog.add(title,kind,media["file_id"])
                 except ValueError as exc:
                     return self.say(chat,str(exc)+" Video izohiga kino nomini yozing.")
+                self.catalog.set_unique(code,media)
                 if self.auto_trailer is not None:
                     self.catalog.update_metadata(code,title,0,"","pending")
                 archive=self.catalog.setting("archive_channel")
@@ -639,7 +661,9 @@ class Bot:
                         self.auto_trailer.queue(code,media,chat,hint,archive,archive_message)
                         notice+="\n🔎 Kino nomi va janri aniqlanib, keyin arxivga saqlanadi. Bosqichlar shu chatda ko‘rsatiladi."
                     except Exception:
-                        notice+="\n⚠️ Treyler navbatga qo‘shilmadi."
+                        # Do not leave an unrecoverable placeholder if queue insertion failed.
+                        self.catalog.delete(code)
+                        return self.office(chat,uid,"⚠️ Navbatga qo‘shilmadi. Video faylni yana yuboring; post joylanmagan.")
                 return self.office(chat,uid,"✅ Kino saqlandi."+notice+(f"\n🔑 Kino kodi: {code}" if self.auto_trailer is not None else "\n\n"+post_text(self.catalog.get(code))))
         if txt in {"2. 📸 Instagram","📸 Instagram"}:
             return self.say(chat,"📸 KinoZoneQR",reply_markup={"inline_keyboard":[[{"text":"Instagram","url":INSTAGRAM}]]})
