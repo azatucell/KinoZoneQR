@@ -166,7 +166,7 @@ def keyboard(rows):
 
 
 def menu(admin=False):
-    rows=[["1. 🔎 Kino kodi orqali izlash"],["2. 📸 Instagram"],["3. 💬 Yordam"]]
+    rows=[["1. 🔎 Kino kodi","2. 📸 Instagram","3. 💬 Yordam"]]
     if admin:
         rows.append(["⚙️ Admin ofis"])
     return keyboard(rows)
@@ -486,7 +486,7 @@ class Bot:
             return self.support(uid,chat,txt)
         if not self.check_channel(uid,chat):
             return
-        if txt in {"1. 🔎 Kino kodi orqali izlash","🔎 Kino kodi"}:
+        if txt in {"1. 🔎 Kino kodi","1. 🔎 Kino kodi orqali izlash","🔎 Kino kodi"}:
             return self.say(chat,"🔑 Instagramdagi kino kodini yuboring.")
         if CODE.fullmatch(txt):
             return self.show(chat,txt)
