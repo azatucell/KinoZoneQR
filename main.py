@@ -250,7 +250,7 @@ def menu(admin=False):
 def admin_menu():
     return keyboard([["🎬 Kino qo‘shish","🛒 Savat","📁 Kino arxivi"],
                      ["📊 Statistika","⚙️ Majburiy kanal","📢 Ommaviy xabar"],
-                     ["💬 Murojaatlar","🏠 Bosh menyu"]])
+                     ["💬 Murojaatlar"],["🏠 Bosh menyu"]])
 
 
 def movie_menu():
