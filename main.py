@@ -343,8 +343,8 @@ class Bot:
                     source=str(Path(tmp)/"source.mp4")
                     output=str(Path(tmp)/"trailer.mp4")
                     self.api.download_clip(media["file_id"],source)
-                    from auto_trailer import brand_supplied, archive_version
-                    brand_supplied(Path(source),Path(output),code,Path(tmp),item=item)
+                    from auto_trailer import smart_brand, archive_version
+                    smart_brand(Path(source),Path(output),code,Path(tmp),item,self.catalog.path)
                     output=archive_version(Path(output),Path(tmp))
                     sent=self.api.upload_video(chat,output,"🎞 Treyler tayyor!\n\n"+caption)
                     try:
@@ -446,7 +446,7 @@ class Bot:
         stage=draft["stage"]
         if stage=="title":return self.say(chat,"🎬 Kino nomini yozing. Yil kerak emas.",reply_markup=keyboard([["❌ Bekor qilish"]]))
         if stage=="genre":return self.say(chat,"🎭 Kino janrini tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
-        if stage=="trailer":return self.say(chat,"🎞 Tarqatishga ruxsatli tayyor treylerni yuboring (5 daqiqagacha). Bot uni kesmaydi, faqat kod va @KinoZoneQr watermark qo‘yadi.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="trailer":return self.say(chat,"🎞 Tarqatishga ruxsatli tayyor treylerni yuboring (5 daqiqagacha). Bot uzun treylerni 30–60 soniyaga montaj qiladi, reklama belgilarini tekshiradi va kino kodi hamda @KinoZoneQr watermark qo‘yadi.",reply_markup=keyboard([["❌ Bekor qilish"]]))
         return self.say(chat,"✅ Treyler qabul qilindi. Endi to‘liq kino faylini yuboring. Avvalgi kino saqlangan bo‘lsa, uning kodini ham yozishingiz mumkin.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def video_media(self,msg):
@@ -660,7 +660,7 @@ class Bot:
             if mode=="trailer_code":
                 if not self.catalog.get(txt):
                     return self.say(chat,"Kino kodi topilmadi.")
-                return self.prompt(uid,chat,"trailer_media","Tarqatish huquqingiz bor 20 MB gacha tayyor treyler yuboring. Kino kodi va @KinoZoneQr watermark qo‘yiladi, video kesilmaydi.",txt)
+                return self.prompt(uid,chat,"trailer_media","Tarqatish huquqingiz bor 20 MB gacha tayyor treyler yuboring. Uzun treyler qisqartiriladi, reklama belgilarini tekshirib kino kodi va @KinoZoneQr watermark qo‘yiladi.",txt)
             if mode=="trailer_media":
                 media=msg.get("video") or msg.get("document")
                 if not media or (msg.get("document") and not (media.get("mime_type") or "").startswith("video/")):
@@ -762,6 +762,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
