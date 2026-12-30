@@ -60,6 +60,13 @@ class KinoTests(unittest.TestCase):
         self.bot.auto_trailer.mark(job,"await_metadata")
         self.assertTrue(self.bot.auto_trailer.correct(job["code"],"Film",2020,"Jangari"))
         self.assertEqual(self.db.get(job["code"])["genre"],"Jangari")
+        self.assertTrue(self.bot.auto_trailer.cancel(job["code"]))
+        self.assertTrue(self.bot.auto_trailer.retry(job["code"]))
+        self.assertFalse(self.bot.auto_trailer.retry(job["code"]))
+        self.message(1,"➕ Kino qo‘shish")
+        self.message(1,video={"file_id":"unnamed"},caption="Duplicate")
+        self.assertIn("avval qo‘shilgan",str(self.api.calls[-1]))
+
         self.assertEqual(clean("The.Matrix.1999.1080p.mkv"),("The Matrix",1999))
         self.assertEqual(genres_from_labels(["action film","comedy film"]),["Komediya","Jangari"])
 
