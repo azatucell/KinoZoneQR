@@ -30,92 +30,149 @@ def probe(path):
     return json.loads(subprocess.check_output(["ffprobe","-v","error","-show_format","-show_streams","-of","json",str(path)],timeout=60))
 
 
-def render(source, output, code, tmp, progress=None):
-    """Select six spaced, non-ending excerpts, preserving the supplied picture and audio."""
-    info=probe(source)
-    duration=float(info["format"]["duration"])
-    if duration<4 or not any(s.get("codec_type")=="video" for s in info["streams"]):
-        raise ValueError("Video yaroqsiz.")
-    audio=any(s.get("codec_type")=="audio" for s in info["streams"])
-    logo=Path(tmp)/"logo.jpg"
-    logo.write_bytes(base64.b64decode(Path(__file__).with_name("logo.b64").read_text()))
-    length=min(5.5,duration/7)
-    count=6 if duration>=30 else max(1,min(6,int(duration//5)))
-    if count==1: length=min(5.5,duration)
-    starts=[max(0,min(duration-length,duration*(0.12+i*0.12))) for i in range(count)]
-    segments=[]
-    for i,start in enumerate(starts):
-        if progress: progress(i,count)
-        part=Path(tmp)/f"part{i}.mp4"
-        graph=(" [0:v]scale=720:850:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-               "pad=720:1280:(ow-iw)/2:180+(850-ih)/2:color=0x101827,setsar=1,fps=30[v];"
-               "[1:v]scale=190:190[logo];[v][logo]overlay=(W-w)/2:1035,"
-               f"drawtext=fontcolor=white:fontsize=50:text='KINO KODI {code}':x=(w-tw)/2:y=95[out]").strip()
-        args=["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-threads","2","-ss",str(start),"-i",str(source),
-              "-i",str(logo)]
-        if not audio: args.extend(["-f","lavfi","-i","anullsrc=r=48000:cl=stereo"])
-        args.extend(["-t",str(length),"-filter_complex_threads","1","-filter_complex",graph,
-                     "-map","[out]","-map","0:a:0" if audio else "2:a:0","-c:v","libx264","-preset","veryfast",
-                     "-crf","25","-maxrate","1600k","-bufsize","3200k","-threads","2","-pix_fmt","yuv420p",
-                     "-c:a","aac","-ar","48000","-ac","2","-b:a","96k",str(part)])
-        subprocess.run(args,check=True,timeout=180,capture_output=True)
-        segments.append(part)
-        if progress: progress(i+1,count)
-    manifest=Path(tmp)/"segments.txt"
-    manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
-    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
-                    "-c","copy","-movflags","+faststart",str(output)],check=True,timeout=60,capture_output=True)
-    if not output.exists() or not 1000<output.stat().st_size<25*1024*1024:
-        raise ValueError("Treyler hajmi yaroqsiz.")
+STYLE_GENRES={
+    "Komediya":("Kulishga tayyormisiz?","Kayfiyatingizni ko‘taradigan kino qidiryapsizmi?","Komediya"),
+    "Drama":("Davomi sizni kutmoqda!","Bu voqea qanday yakunlanadi deb o‘ylaysiz?","Drama"),
+    "Dahshat":("Oxirigacha ko‘ra olasizmi?","Sirli va qo‘rqinchli voqealar sizga yoqadimi?","DahshatKino"),
+    "Jangari":("Haqiqiy harakat boshlandi!","Jangari kinolarni yoqtirasizmi?","JangariKino"),
+}
+
+def genre_style(item):
+    genre=(item["genre"] or "").split(",")[0].strip() if item and "genre" in item.keys() else ""
+    return STYLE_GENRES.get(genre,("Davomi Telegramda!","Keyingi voqeani o‘tkazib yubormang!","Kinolar"))
 
 
-def brand_supplied(source,output,code,tmp,progress=None):
-    info=probe(source)
-    duration=float(info["format"]["duration"])
-    if not 0.5<=duration<=300 or not any(x.get("codec_type")=="video" for x in info["streams"]):
-        raise ValueError("Treyler 5 daqiqagacha bo‘lishi kerak")
-    logo=Path(tmp)/"logo.jpg"
-    logo.write_bytes(base64.b64decode(Path(__file__).with_name("logo.b64").read_text()))
-    graph=("[0:v]scale=720:850:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-           "pad=720:1280:(ow-iw)/2:180+(850-ih)/2:color=0x101827,setsar=1,fps=30[v];"
-           "[1:v]scale=190:190[l];[v][l]overlay=(W-w)/2:1035,"
-           f"drawtext=fontcolor=white:fontsize=50:text='KINO KODI {code}':x=(w-tw)/2:y=95[out]")
-    maxrate=max(350,min(1800,int(250000/duration)))
-    args=["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-threads","2","-i",str(source),"-i",str(logo),
-          "-filter_complex_threads","1","-filter_complex",graph,"-map","[out]","-map","0:a:0?",
-          "-c:v","libx264","-preset","veryfast","-crf","24","-maxrate",f"{maxrate}k","-bufsize",f"{maxrate*2}k",
-          "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","96k",
-          "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)]
-    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True) as proc:
-        timer=threading.Timer(max(180,duration*5),proc.kill);timer.daemon=True;timer.start()
+def instagram_caption(item):
+    _,hook,tag=genre_style(item)
+    genre=item["genre"] or ""
+    title=item["title"]
+    return (f"🎬 {title}\n{hook}\n"+(f"🎭 {genre}\n" if genre else "")+
+            f"\n🔑 Kino kodi: {item['code']}\n📲 Telegramda @kinozoneqrbot ni oching va kodni yuboring.\n"
+            "🍿 Kinoni birga tomosha qiladigan do‘stingizga ulashing!\n"
+            "Yangi kinolar uchun @KinoZoneQr ga obuna bo‘ling.\n\n"
+            f"#KinoZoneQr #KinoKod #KinoTavsiyasi #Kino #{tag}")
+
+
+def font_option():
+    for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf","/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"):
+        if Path(p).is_file():return "fontfile="+p+":"
+    return "font=Sans Bold:"
+
+
+def write_brand_text(tmp,code,item=None):
+    (Path(tmp)/"brand_code.txt").write_text(f"Kino kodi: {code}",encoding="utf-8")
+    (Path(tmp)/"brand_handle.txt").write_text("@KinoZoneQr",encoding="utf-8")
+    hook=genre_style(item)[0] if item is not None else "Davomi Telegramda!"
+    (Path(tmp)/"brand_hook.txt").write_text(hook,encoding="utf-8")
+
+
+def branded_filter():
+    font=font_option()
+    # Safe centered typography; keep the original picture uncut on a black 9:16 canvas.
+    return ("scale=1080:920:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            "pad=1080:1920:(ow-iw)/2:370+(920-ih)/2:color=black,setsar=1,fps=30,"
+            f"drawtext={font}textfile=brand_code.txt:expansion=none:fontcolor=white:fontsize=72:x=(w-tw)/2:y=315,"
+            f"drawtext={font}textfile=brand_handle.txt:expansion=none:fontcolor=white:fontsize=49:x=(w-tw)/2:y=1306,"
+            f"drawtext={font}textfile=brand_hook.txt:expansion=none:fontcolor=white:fontsize=37:x=(w-tw)/2:y=1372")
+
+
+def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,length=None):
+    source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
+    info=probe(source);duration=float(info["format"]["duration"])
+    if not any(x.get("codec_type")=="video" for x in info["streams"]):raise ValueError("Video yaroqsiz")
+    if length is None:
+        if not 0.5<=duration<=300:raise ValueError("Treyler 5 daqiqagacha bo‘lishi kerak")
+    else:duration=min(float(length),duration-max(0,start or 0))
+    if duration<=0:raise ValueError("Video davomiyligi yaroqsiz")
+    write_brand_text(tmp,code,item)
+    args=["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-threads","2"]
+    if start is not None:args.extend(["-ss",str(start)])
+    args.extend(["-i",str(source)])
+    if length is not None:args.extend(["-t",str(duration)])
+    args.extend(["-filter_threads","1","-vf",branded_filter(),"-map","0:v:0","-map","0:a:0?",
+          "-c:v","libx264","-preset","veryfast","-crf","19","-maxrate","6500k","-bufsize","13000k",
+          "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","192k",
+          "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)])
+    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,cwd=tmp) as proc:
+        timer=threading.Timer(max(180,duration*6),proc.kill);timer.daemon=True;timer.start()
         try:
             for line in proc.stdout:
                 if progress and line.startswith("out_time_us="):
                     try:elapsed=int(line.split("=",1)[1])/1_000_000
                     except ValueError:continue
-                    progress(min(elapsed,duration),duration)
+                    progress(max(0,min(elapsed,duration)),duration)
             if proc.wait()!=0:raise OSError("Treylerga ishlov berilmadi")
         finally:timer.cancel()
-    if not output.exists() or not 1000<output.stat().st_size<45*1024*1024:
-        raise ValueError("Treyler fayli juda katta yoki yaroqsiz")
+    if not output.exists() or not 1000<output.stat().st_size<300*1024*1024:raise ValueError("Treyler fayli yaroqsiz")
     if progress:progress(duration,duration)
 
 
+def brand_supplied(source,output,code,tmp,progress=None,item=None):
+    encode_brand(source,output,code,tmp,progress,item)
+
+
+def render(source,output,code,tmp,progress=None,item=None):
+    info=probe(source);duration=float(info["format"]["duration"])
+    if duration<4:raise ValueError("Video yaroqsiz")
+    length=min(5.5,duration/7);count=6 if duration>=30 else max(1,min(6,int(duration//5)))
+    if count==1:length=min(5.5,duration)
+    starts=[max(0,min(duration-length,duration*(0.12+i*0.12))) for i in range(count)]
+    segments=[]
+    for i,start in enumerate(starts):
+        if progress:progress(i,count)
+        out=Path(tmp)/f"part{i}.mp4"
+        encode_brand(source,out,code,tmp,None,item,start,length)
+        segments.append(out)
+        if progress:progress(i+1,count)
+    manifest=Path(tmp)/"segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
+                    "-c","copy","-movflags","+faststart",str(output)],check=True,timeout=60,capture_output=True)
+
+
+def best_cover_time(source,duration):
+    best=(float("-inf"),max(0,duration*0.2))
+    for ratio in (0.15,0.3,0.5,0.68):
+        t=max(0,min(duration-0.1,duration*ratio))
+        try:
+            data=subprocess.check_output(["ffmpeg","-nostdin","-loglevel","error","-threads","1","-ss",str(t),"-i",str(source),
+                        "-frames:v","1","-vf","scale=80:45,format=gray","-f","rawvideo","pipe:1"],timeout=12)
+            if len(data)!=3600:continue
+            mean=sum(data)/len(data);variance=sum((x-mean)**2 for x in data)/len(data)
+            score=variance**0.5-abs(mean-115)*0.3
+            if score>best[0]:best=(score,t)
+        except (OSError,subprocess.SubprocessError):pass
+    return best[1]
+
+
 def make_cover(source,output,item,tmp):
+    source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     duration=float(probe(source)["format"]["duration"])
-    title=Path(tmp)/"cover_title.txt"
-    label=item["title"]+(f" ({item['year']})" if item["year"] else "")
-    title.write_text("\n".join(textwrap.wrap(label,width=26)[:3]),encoding="utf-8")
-    logo=Path(tmp)/"logo.jpg"
-    if not logo.exists(): logo.write_bytes(base64.b64decode(Path(__file__).with_name("logo.b64").read_text()))
-    graph=("[0:v]scale=720:760:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-           "pad=720:1280:(ow-iw)/2:205+(760-ih)/2:color=0x101827,setsar=1[v];"
-           "[1:v]scale=180:180[l];[v][l]overlay=(W-w)/2:1050,"
-           "drawtext=textfile=cover_title.txt:expansion=none:fontcolor=white:fontsize=40:line_spacing=6:x=(w-tw)/2:y=35,"
-           f"drawtext=fontcolor=white:fontsize=48:text='KINO KODI {item['code']}':x=(w-tw)/2:y=970[out]")
-    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(max(0,duration*0.22)),"-i",str(source),
-                    "-i",str(logo),"-filter_complex_threads","1","-filter_complex",graph,"-map","[out]","-frames:v","1",
-                    "-threads","1","-q:v","3",str(output)],cwd=tmp,check=True,capture_output=True,timeout=90)
+    write_brand_text(tmp,item["code"],item)
+    title=item["title"]
+    (tmp/"cover_title.txt").write_text("\n".join(textwrap.wrap(title,width=25)[:3]),encoding="utf-8")
+    font=font_option()
+    graph=("scale=1080:760:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+           "pad=1080:1920:(ow-iw)/2:480+(760-ih)/2:color=black,setsar=1,"
+           f"drawtext={font}textfile=cover_title.txt:expansion=none:fontcolor=white:fontsize=59:line_spacing=8:x=(w-tw)/2:y=270,"
+           f"drawtext={font}textfile=brand_code.txt:expansion=none:fontcolor=white:fontsize=64:x=(w-tw)/2:y=1268,"
+           f"drawtext={font}textfile=brand_handle.txt:expansion=none:fontcolor=white:fontsize=45:x=(w-tw)/2:y=1355")
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(best_cover_time(source,duration)),"-i",str(source),
+                    "-filter_threads","1","-vf",graph,"-map","0:v:0","-frames:v","1","-threads","1","-q:v","2",str(output)],
+                    cwd=tmp,check=True,capture_output=True,timeout=90)
+
+
+def archive_version(path,tmp):
+    # Keep the Instagram master untouched. Telegram's cloud upload cap is 50 MB.
+    if path.stat().st_size<46*1024*1024:return path
+    duration=float(probe(path)["format"]["duration"])
+    rate=max(250,int((40*1024*1024*8/max(1,duration)/1000)-128))
+    dest=Path(tmp)/"archive_trailer.mp4"
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-i",str(path),
+        "-c:v","libx264","-preset","veryfast","-b:v",f"{rate}k","-maxrate",f"{rate}k","-bufsize",f"{rate*2}k",
+        "-pix_fmt","yuv420p","-threads","2","-c:a","aac","-b:a","96k","-movflags","+faststart",str(dest)],
+        check=True,capture_output=True,timeout=max(180,int(duration*6)))
+    if dest.stat().st_size>=49*1024*1024:raise ValueError("Arxiv treyleri hajmi juda katta")
+    return dest
 
 
 CHUNK=1024*1024
@@ -173,24 +230,35 @@ async def download_large(file_id,dest,size,progress):
     if dest.stat().st_size!=size: raise ValueError("Kino to‘liq yuklanmadi")
 
 
-def upload_api(path, data=None, headers=None):
+def upload_api(path, data=None, headers=None,timeout=90):
     req=urllib.request.Request(BASE+path,data=data,headers={"Authorization":"Apikey "+os.environ["UPLOAD_POST_API_KEY"],**(headers or {})})
-    with urllib.request.urlopen(req,timeout=90) as resp:
+    with urllib.request.urlopen(req,timeout=timeout) as resp:
         return json.load(resp)
 
 
-def submit(path, caption, request_id, cover=None):
+def submit(path,caption,request_id,cover=None):
     boundary="kino"+uuid.uuid4().hex
     values={"user":"default","platform[]":"instagram","title":caption,"instagram_description":caption,
             "media_type":"REELS","share_to_feed":"true","async_upload":"true","request_id":request_id}
     parts=[f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k,v in values.items()]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="video"; filename="trailer.mp4"\r\nContent-Type: video/mp4\r\n\r\n'.encode())
-    parts.append(path.read_bytes())
+    parts.append(Path(path))
     if cover:
         parts.append(f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="cover_image"; filename="cover.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode())
-        parts.append(Path(cover).read_bytes())
+        parts.append(Path(cover))
     parts.append(f"\r\n--{boundary}--\r\n".encode())
-    return upload_api("/api/upload",b"".join(parts),{"Content-Type":"multipart/form-data; boundary="+boundary,"X-Request-Id":request_id})
+    size=sum(p.stat().st_size if isinstance(p,Path) else len(p) for p in parts)
+    def body():
+        for part in parts:
+            if isinstance(part,Path):
+                with part.open("rb") as source:
+                    while True:
+                        chunk=source.read(256*1024)
+                        if not chunk:break
+                        yield chunk
+            else:yield part
+    return upload_api("/api/upload",body(),{"Content-Type":"multipart/form-data; boundary="+boundary,
+       "Content-Length":str(size),"X-Request-Id":request_id},timeout=300)
 
 
 def minutes(seconds):
@@ -355,7 +423,7 @@ class AutoTrailer:
             elif state=="published":index=5;mask=63
             elif index<0 and state!="queued":index=0
             if state not in ("duplicate","cancelled") or index>=0:
-                for i,step in enumerate(("Treyler yuklash","Nom va janr kiritildi","Kod va logotip qo‘yish","Instagram muqovasi","Arxivga saqlash","Instagramga joylash") if row["trailer_file_id"] else STAGES):
+                for i,step in enumerate(("Treyler yuklash","Nom va janr kiritildi","Kod va watermark qo‘yish","Instagram muqovasi","Arxivga saqlash","Instagramga joylash") if row["trailer_file_id"] else STAGES):
                     done=bool(mask & (1<<i))
                     if i==index and state!="published" and not done:
                         symbol={"await_metadata":"⚠️","failed":"❌","unknown":"❔","cancelled":"⏹","retry_wait":"⏳","queued":"⏳"}.get(state,"🔄")
@@ -468,7 +536,9 @@ class AutoTrailer:
         if not archive:raise OSError("Archive not configured")
         if job["trailer_archive_message"]:return
         try:
-            sent=self.bot.api.upload_video(archive,output,"🎞 TREYLER ARXIVI\n"+self.caption(item))
+            with tempfile.TemporaryDirectory(prefix="kino-archive-",dir=self.cache_dir()) as tmp:
+                archived=archive_version(Path(output),tmp)
+                sent=self.bot.api.upload_video(archive,archived,"🎞 TREYLER ARXIVI\n"+self.caption(item))
             with self.catalog.db() as db:
                 db.execute("UPDATE trailer_jobs SET trailer_archive_message=? WHERE id=?",(sent["message_id"],job["id"]))
         except Exception:
@@ -591,9 +661,9 @@ class AutoTrailer:
                         status.step(1,True)
                         status.set("🔎 Nom va janr kiritildi" if supplied else "🔎 Kino nomi va janri aniqlandi",1,1,True)
                         if supplied:
-                            status.set("🎞 Kod va logotip qo‘yilmoqda",0,1,True)
-                            brand_supplied(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Kod va logotip qo‘yilmoqda",n,t))
-                        else:render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t))
+                            status.set("🎞 Kod va watermark qo‘yilmoqda",0,1,True)
+                            brand_supplied(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Kod va watermark qo‘yilmoqda",n,t),item)
+                        else:render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t),item)
                         status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
                         make_cover(source,cover,item,tmp)
@@ -622,7 +692,7 @@ class AutoTrailer:
                     if not db.execute("UPDATE trailer_jobs SET state='posting',post_started=1,updated=? WHERE id=? AND state='rendering'",(int(time.time()),job["id"])).rowcount:return
                 status.set("📲 Instagramga yuborilmoqda",0,0,True)
                 try:
-                    data=submit(output,self.caption(item),job["id"],cover)
+                    data=submit(output,instagram_caption(item),job["id"],cover)
                     with self.catalog.db() as db:
                         fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
                     self.result(fresh,data)
@@ -652,4 +722,5 @@ class AutoTrailer:
                 if job:self.process(job)
             except Exception as exc:LOG.warning("Trailer worker: %s",type(exc).__name__)
             self.wake.wait(10);self.wake.clear()
+
 
