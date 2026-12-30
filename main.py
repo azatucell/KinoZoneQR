@@ -248,14 +248,13 @@ def menu(admin=False):
 
 
 def admin_menu():
-    return keyboard([["🎬 Kino qo‘shish","🛒 Savat"],
-                     ["📁 Kino arxivi","📊 Statistika"],
-                     ["⚙️ Majburiy kanal","📢 Ommaviy xabar"],
-                     ["💬 Murojaatlar"],["🏠 Bosh menyu"]])
+    return keyboard([["🎬 Kino qo‘shish","🛒 Savat","📁 Kino arxivi"],
+                     ["📊 Statistika","⚙️ Majburiy kanal","📢 Ommaviy xabar"],
+                     ["💬 Murojaatlar","🏠 Bosh menyu"]])
 
 
 def movie_menu():
-    return keyboard([["➕ Kino qo‘shish","🗑 Kino o‘chirish"],["⬅️ Admin ofis"]])
+    return keyboard([["➕ Kino qo‘shish","🗑 Kino o‘chirish","⬅️ Admin ofis"]])
 
 
 def movie_title(row):
@@ -509,7 +508,7 @@ class Bot:
         self.pending[uid]=("new_flow","")
         stage=draft["stage"]
         if stage=="title":return self.say(chat,"Kino nomini yozing.",reply_markup=keyboard([["❌ Bekor qilish"]]))
-        if stage=="genre":return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
+        if stage=="genre":return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
         if stage=="trailer":return self.say(chat,"Treyler yuboring (5 daqiqagacha).",reply_markup=keyboard([["❌ Bekor qilish"]]))
         return self.say(chat,"To‘liq kino yoki mavjud kodni yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
@@ -530,7 +529,7 @@ class Bot:
             draft.update(stage="genre",title=txt)
             return self.draft_prompt(chat,uid,draft)
         if stage=="genre":
-            if txt not in GENRES:return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
+            if txt not in GENRES:return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
             draft.update(stage="trailer",genre=txt)
             return self.draft_prompt(chat,uid,draft)
         if stage=="trailer":
