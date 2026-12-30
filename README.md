@@ -14,3 +14,9 @@ Hostingda `BOT_TOKEN` va `ADMIN_IDS` (Telegram raqamli IDlar) kerak. Tokenni kod
 - Faqat tarqatishga ruxsatli film va media qo‘shing.
 
 Test: `python -m unittest -v`.
+
+## Fayllar va treyler
+- Telegramdagi video/file_id yoki ruxsatli kanal posti havolasi orqali kino qayta yuklanmasdan nusxalanadi.
+- Havola qo‘shish: Kino nomi | https://t.me/c/.../123 yoki https://t.me/kanal/123. Bot manba postiga kirish huquqiga ega bo‘lishi kerak. Himoyalangan kontent nusxalanmaydi.
+- Bevosita HTTPS MP4 havolalar Telegramning URL yuklash limitiga bo‘ysunadi; boshqa havolalar tugma sifatida beriladi.
+- Treyler yasash: admin ofis → kino kodi → tarqatishga ruxsatli 20 MB gacha video parcha. Boshlanish sekundini izohga yozish mumkin. FFmpeg 20 soniyagacha, 720×1280 MP4 tayyorlaydi; manba audio saqlanadi. Instagramga avtomatik e’lon qilinmaydi, arxivga loyiha sifatida saqlanadi.
