@@ -13,6 +13,8 @@ class FakeAPI:
     def call(self, method, **params):
         self.calls.append((method, params))
         if method=="getMe": return {"id":99}
+        if method=="deleteMessage":return True
+        if method in ("sendVideo","sendDocument"):return {"message_id":100+len(self.calls)}
         if method=="getChat": return {"id":-1005973142233,"type":"channel"}
         if method=="getChatMember": return {"status":"administrator" if params["user_id"]==99 else "left","can_post_messages":True}
         return {}
@@ -53,6 +55,9 @@ class KinoTests(unittest.TestCase):
         self.message(1,"⚙️ Admin ofis")
         self.message(1,"➕ Kino qo‘shish")
         self.message(1,"Original")
+        self.assertIn("Русский",str(self.api.calls[-1]))
+        self.message(1,"🇺🇿 O‘zbekcha")
+        self.message(1,"🎬 Kino")
         self.assertIn("Komediya",str(self.api.calls[-1]))
         self.message(1,"Jangari")
         self.message(1,video={"file_id":"clip","file_size":1000,"duration":35})
@@ -116,6 +121,8 @@ class KinoTests(unittest.TestCase):
 
         self.message(1,"➕ Kino qo‘shish")
         self.message(1,"Original")
+        self.message(1,"🇷🇺 Русский")
+        self.message(1,"🎬 Kino")
         self.message(1,"Drama")
         self.message(1,video={"file_id":"clip2","file_size":2000})
         self.message(1,video={"file_id":"movie","file_size":1624439231})
@@ -165,6 +172,37 @@ class KinoTests(unittest.TestCase):
         self.assertNotIn("Finished",body)
         self.assertNotIn("Cancelled",body)
         self.assertIn("📊 Statistika",body)
+        self.message(1,"➕ Kino qo‘shish");self.message(1,"Serial")
+        self.message(1,"🇰🇿 Қазақша");self.message(1,"📺 Serial");self.message(1,"3");self.message(1,"Drama")
+        self.message(1,video={"file_id":"series-clip","file_size":1000,"duration":10})
+        self.message(1,video={"file_id":"episode1"})
+        serial=self.db.search("Serial")[0]["code"]
+        self.assertEqual(self.db.get(serial)["language"],"kk")
+        self.assertEqual(self.db.get(serial)["episode_total"],3)
+        self.message(2,serial)
+        self.assertEqual(self.api.calls[-1][1]["video"],"episode1")
+        self.assertNotIn("2-qism",str(self.api.calls[-1][1]["reply_markup"]))
+        self.message(1,video={"file_id":"episode2"})
+        self.message(1,video={"file_id":"episode3"})
+        self.assertEqual(len(self.db.episode_rows(serial)),3)
+        self.message(2,serial)
+        self.assertIn("2-qism",str(self.api.calls[-1][1]["reply_markup"]))
+        self.bot.handle({"callback_query":{"id":"test","from":{"id":2},"message":{"chat":{"id":2},"message_id":11},"data":f"ep:{serial}:2"}})
+        self.assertEqual(self.api.calls[-1][1]["video"],"episode2")
+        self.assertIn("1-qism",str(self.api.calls[-1][1]["reply_markup"]))
+        self.assertIn("3-qism",str(self.api.calls[-1][1]["reply_markup"]))
+        self.assertIn("Қазақша",self.api.calls[-1][1]["caption"])
+        with self.db.db() as db:
+            db.execute("UPDATE trailer_jobs SET archive_chat=?,archive_message=901,trailer_archive_message=902 WHERE code=?",(DEFAULT_ARCHIVE,serial))
+        refs=self.db.prepare_archive_delete(serial)
+        self.assertEqual(len(refs),4)
+        self.assertIn("arxivdan",self.bot.delete_with_archive(serial))
+        self.assertIsNone(self.db.get(serial))
+        self.assertEqual(len(self.db.episode_rows(serial)),0)
+        deleted=[p["message_id"] for m,p in self.api.calls if m=="deleteMessage"]
+        self.assertIn(901,deleted);self.assertIn(902,deleted)
+        self.assertEqual(len(deleted),4)
+
 
     def test_broadcast_and_deletion_confirmation(self):
         self.message(1,"⚙️ Admin ofis")
