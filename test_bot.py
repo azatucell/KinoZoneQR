@@ -79,11 +79,15 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(item["genre"],"Jangari")
         caption=instagram_caption(item)
         # Layout checks for portrait, landscape, square and rotated content.
-        for w,h,expected in ((1080,1920,(764,1360)),(1920,1080,(1080,608)),(1080,1080,(1080,1080))):
+        for w,h,expected in ((1080,1920,(1080,1920)),(1920,1080,(1080,608)),(1080,1080,(1080,1080))):
             info={"streams":[{"codec_type":"video","width":w,"height":h}]}
             self.assertEqual(frame_layout(info)[:2],expected)
         rotated={"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":90}]}]}
-        self.assertEqual(frame_layout(rotated)[:2],(764,1360))
+        self.assertEqual(frame_layout(rotated)[:2],(1080,1920))
+        for variant in range(3):
+            tall={"streams":[{"codec_type":"video","width":720,"height":1280}]}
+            self.assertEqual(frame_layout(tall,variant)[:3],(1080,1920,0))
+
         if shutil.which("ffmpeg") and shutil.which("ffprobe"):
             work=Path(self.temp.name)
             for variant,(w,h) in enumerate(((180,320),(320,180),(240,240))):
