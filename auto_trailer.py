@@ -543,6 +543,9 @@ class AutoTrailer:
                 changed=db.execute("UPDATE trailer_jobs SET state='cancelled',updated=?,detail='admin_cancel' WHERE id=? AND state IN ('await_approval','approved')",
                                    (int(time.time()),job_id)).rowcount
         if changed:
+            self.bot.clear_ui(chat,"cover:"+job_id)
+            self.bot.clear_ui(chat,"studio:"+job_id)
+            if not approve:self.bot.clear_ui(chat,"preview:"+job_id,extra=(row["preview_message"],))
             Progress(self,row).finish(f"✅ Kino {row['code']}: Instagramga joylash tasdiqlandi." if approve else f"⏹ Kino {row['code']}: Instagram posti bekor qilindi.")
             self.wake.set()
         return bool(changed)
@@ -574,7 +577,9 @@ class AutoTrailer:
                         VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
                        (str(uuid.uuid4()),row["code"],row["file_id"],row["file_size"],chat,int(time.time()),row["filename"],row["hint"],row["archive_chat"],row["archive_message"],
                         row["trailer_file_id"],row["movie_file_size"],2 if row["trailer_file_id"] else 0,(int(row["style_variant"])+1)%STYLE_COUNT if variant is None else variant))
-        Progress(self,row).finish(f"🔄 Kino {row['code']}: qayta ishlanmoqda.")
+        self.bot.clear_ui(chat,"cover:"+job_id)
+        self.bot.clear_ui(chat,"studio:"+job_id)
+        self.bot.clear_ui(chat,"preview:"+job_id,extra=(row["preview_message"],row["progress_message"]))
         self.wake.set()
         return True
 
@@ -588,7 +593,9 @@ class AutoTrailer:
         if not job:return False
         choices=[{"text":name+(" ✓" if i==job["style_variant"] else ""),"callback_data":f"style:{job_id}:{i}"} for i,name in enumerate(STYLE_NAMES)]
         buttons=[choices[i:i+3] for i in range(0,len(choices),3)]
-        self.bot.say(chat,"🎨 Uslubni tanlang.",reply_markup={"inline_keyboard":buttons})
+        self.bot.clear_ui(chat,"studio:"+job_id)
+        self.bot.clear_ui(chat,"cover:"+job_id)
+        self.bot.remember_ui(chat,self.bot.say(chat,"🎨 Uslubni tanlang.",reply_markup={"inline_keyboard":buttons}),"studio:"+job_id)
         return True
 
     def cover_choices(self,job_id,chat):
@@ -596,14 +603,18 @@ class AutoTrailer:
         if not job:return False
         source=self.cache_dir()/(job_id+".trailer.mp4")
         if not source.is_file():return False
+        self.bot.clear_ui(chat,"cover:"+job_id)
+        self.bot.clear_ui(chat,"studio:"+job_id)
         try:
             duration=float(probe(source)["format"]["duration"])
             for n,fraction in enumerate((0.16,0.48,0.78),1):
                 target=self.cache_dir()/(job_id+f".cover-choice-{n}.jpg")
                 subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-threads","1","-ss",str(max(0,min(duration-.05,duration*fraction))),"-i",str(source),"-frames:v","1","-q:v","2","-threads","1",str(target)],check=True,timeout=20,capture_output=True)
-                self.bot.api.upload_photo(chat,target,f"🖼 Muqova {n}/3",{"inline_keyboard":[[{"text":"✅ Tanlash","callback_data":f"cover_pick:{job_id}:{n}"}]]})
+                sent=self.bot.api.upload_photo(chat,target,f"🖼 Muqova {n}/3",{"inline_keyboard":[[{"text":"✅ Tanlash","callback_data":f"cover_pick:{job_id}:{n}"}]]})
+                self.bot.remember_ui(chat,sent,"cover:"+job_id)
             return True
         except Exception as exc:
+            self.bot.clear_ui(chat,"cover:"+job_id)
             self.bot.report_error("Muqova",exc,job["code"])
             return False
 
@@ -615,7 +626,16 @@ class AutoTrailer:
         target=self.cache_dir()/(job_id+".cover.jpg")
         temporary=target.with_suffix(".tmp")
         shutil.copyfile(candidate,temporary);os.replace(temporary,target)
-        self.bot.say(chat,f"✅ {number}-muqova tanlandi. Instagramga joylashni tasdiqlang.",reply_markup=self.preview_markup(job))
+        self.bot.clear_ui(chat,"cover:"+job_id)
+        self.bot.clear_ui(chat,"studio:"+job_id)
+        item=self.catalog.get(job["code"])
+        caption=f"🎞 TREYLER TAYYOR • ✅ {number}-muqova tanlandi\n\n"+instagram_caption(item)
+        try:
+            if not job["preview_message"]:raise ValueError("Preview missing")
+            self.bot.api.call("editMessageCaption",chat_id=chat,message_id=job["preview_message"],caption=caption[:1024],reply_markup=self.preview_markup(job))
+        except Exception:
+            # Preserve the main video and keep control buttons available.
+            self.bot.remember_ui(chat,self.bot.say(chat,f"✅ {number}-muqova tanlandi.",reply_markup=self.preview_markup(job)),"studio:"+job_id)
         return True
 
     def clear_previous_trailers(self,job):
@@ -635,8 +655,10 @@ class AutoTrailer:
         if not archive or not message:raise OSError("Treyler arxivda topilmadi")
         markup=self.preview_markup(job)
         caption="🎞 TREYLER TAYYOR — tasdiqlashingiz kutilmoqda\n\n"+instagram_caption(item)
+        self.bot.clear_ui(job["chat"],"preview:"+job["id"],extra=(job["preview_message"],))
         sent=self.bot.api.call("copyMessage",chat_id=job["chat"],from_chat_id=archive,message_id=message,
                               caption=caption[:1024],reply_markup=markup)
+        self.bot.remember_ui(job["chat"],sent,"preview:"+job["id"])
         with self.catalog.db() as db:
             db.execute("UPDATE trailer_jobs SET preview_message=? WHERE id=?",(sent.get("message_id",0),job["id"]))
         return sent
@@ -654,19 +676,12 @@ class AutoTrailer:
     def queue_content(self):
         with self.catalog.db() as db:
             rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
-                j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','posting','failed','unknown') AND m.code IS NOT NULL
+                j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state IN ('queued','rendering','retry_wait','await_approval','approved','posting') AND m.code IS NOT NULL
                 ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
                 WHEN 'await_approval' THEN 2 WHEN 'approved' THEN 3 WHEN 'retry_wait' THEN 4 WHEN 'failed' THEN 5 WHEN 'await_metadata' THEN 6 WHEN 'unknown' THEN 7 WHEN 'queued' THEN 8 ELSE 9 END,
                 CASE WHEN j.state='queued' THEN j.updated ELSE -j.updated END LIMIT 10""").fetchall()
-            counts={r[0]:r[1] for r in db.execute("SELECT j.state,count(*) FROM trailer_jobs j JOIN movies m ON m.code=j.code WHERE j.state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','posting','failed','unknown') GROUP BY j.state")}
-        labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","await_metadata":"Nom yoki janr kutilmoqda","posting":"Instagramda tekshirilmoqda","published":"Joylandi","await_approval":"👀 Tasdiqlashingiz kutilmoqda","approved":"Tasdiqlandi, post navbatda","failed":"⚠️ Yuklanmay qoldi","unknown":"Natija noaniq","cancelled":"Bekor qilindi","duplicate":"Takroriy kino"}
-        msg=("🛒 Savat\n📊 Statistika\n"
-             f"📥 Ishlanmoqda: {counts.get('rendering',0)} | ⏳ Navbatda: {counts.get('queued',0)}\n"
-             f"⚠️ Yuklanmay qolgan: {counts.get('failed',0)+counts.get('retry_wait',0)} | 📝 Ma’lumot kutilmoqda: {counts.get('await_metadata',0)}\n"
-             f"👀 Tasdiq kutilmoqda: {counts.get('await_approval',0)} | ⏳ Tasdiqlangan: {counts.get('approved',0)}\n"
-             f"📲 Instagramda: {counts.get('posting',0)}\n"
-             f"❔ Natija noaniq: {counts.get('unknown',0)}\n"
-             "Har 10 soniyada yangilanadi.")
+        labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","posting":"Instagramda tekshirilmoqda","await_approval":"Tasdiqlash kutilmoqda","approved":"Instagramga yuborish navbatida"}
+        msg="🛒 Savat"
         buttons=[]
         place=0
         for row in rows:
@@ -675,9 +690,15 @@ class AutoTrailer:
             msg+=f"\n\n🎬 {code}"+(f" — {title[:80]}" if title and title!="Aniqlanmoqda" else "")+f"\n{labels.get(state,state)}"
             if state=="queued":
                 place+=1
-                msg+=f" • Navbat: {place}"
+                msg+=f" • Navbat: {place}\n⌛ Qolgan: navbatga bog‘liq"
             if state=="retry_wait":
-                msg+=f" • {minutes(max(0,row['next_attempt']-time.time()))}"
+                msg+=f"\n⌛ Qayta urinishgacha: {minutes(max(0,row['next_attempt']-time.time()))}"
+            elif state=="await_approval":
+                msg+="\n⌛ Qolgan: tasdiqlashingizga bog‘liq"
+            elif state=="approved":
+                msg+="\n⌛ Qolgan: Instagramga yuborish navbatiga bog‘liq"
+            elif state in ("rendering","posting") and not row["progress_text"]:
+                msg+="\n⏳ Foiz: hisoblanmoqda\n⌛ Qolgan: hisoblanmoqda"
             index=row["stage_index"]
             mask=row["stage_mask"]
             if state=="await_metadata":index=1;mask|=1
@@ -707,7 +728,7 @@ class AutoTrailer:
 
     def list_jobs(self,chat):
         msg,markup=self.queue_content()
-        sent=self.bot.say(chat,msg,reply_markup=markup)
+        sent=self.bot.menu_message(chat,msg,reply_markup=markup)
         message_id=sent.get("message_id",0)
         if message_id:
             with self.queue_lock:self.queue_views[chat]=(message_id,msg,markup,time.monotonic())
