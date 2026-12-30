@@ -1,4 +1,4 @@
-"""Bounded, durable Instagram comment monitoring; never hides/deletes comments."""
+"""Bounded Instagram replies, insult alerts and explicit advertising moderation."""
 import json
 import logging
 import os
@@ -17,7 +17,12 @@ MAX_REPLIES = 5
 MAX_ALERTS = 10
 MAX_DAILY_REPLIES = 30
 
-BAD = r"\b(?:yomon|rasvo|axlat|ahmoq|aldov|aldamchi|yolg['ʻ]?on|firibgar|la['ʻ]?nati|haromi|sifatsiz|ishlamay\w*|topilmay\w*|topolmad\w*|yo['ʻ]?qku|bo['ʻ]?lmayapti|ochilmay\w*|chiqmay\w*|нету|обман\w*|мошенник\w*|ужасн\w*|туп\w*|идиот\w*|говно|хуй\w*|бля\w*|плох\w*|не\s+(?:работает|открывается|наш[её]л|нашла|могу)|жаман|өтірік|ақымақ|ашылмай\w*|істемей\w*|ишлама\w*|ёмон|ахмоқ|алдов|ёлғон)\b|👎|🤬|🖕"
+# Criticism and service complaints are not insults.
+ABUSE = r"\b(?:ahmoq\w*|axmoq\w*|haromi\w*|la['ʻ]?nati\w*|itvachcha\w*|eshshak|dalbayob\w*|suka|blyat\w*|xuy\w*|pidor\w*|gandon\w*|idiot\w*|тупиц\w*|идиот\w*|дебил\w*|мудак\w*|сука|хуй\w*|пизд\w*|ебан\w*|ёбан\w*|бля\w*|пидор\w*|ахмоқ\w*|ҳароми\w*|ақымақ\w*)\b|🖕"
+COMPLAINT = r"\b(?:yomon|rasvo|sifatsiz|aldov|yolg['ʻ]?on|ishlamay\w*|topilmay\w*|topolmad\w*|ochilmay\w*|chiqmay\w*|bo['ʻ]?lmayapti|нету|обман\w*|плох\w*|не\s+(?:работает|открывается|наш[её]л|нашла|могу)|жаман|ашылмай\w*|істемей\w*|ишлама\w*|ёмон)\b|👎"
+LINK = r"(?:https?://|www\.|t\.me/|telegram\.me/|wa\.me/|@[a-z0-9_.]+)"
+PROMOTION = r"\b(?:obuna bo['ʻ]?l\w*|kanalimizga|kanalimga|profilimga|profilimizga|bizning kanal|mening kanal|reklama uchun|buyurtma bering|sotib oling|sotaman|sotiladi|chegirma\w*|promo\s*kod\w*|promokod\w*|pul ishlash|daromad ol\w*|stavka\w*|kazino|казино|заработок|заработай\w*|подпиш\w*|закаж\w*|купите|скидк\w*|промокод\w*|продам|жазылыңыз|арнама)\b"
+STRONG_PROMOTION = r"\b(?:reklama uchun (?:yoz\w*|murojaat\w*)|(?:tez|oson|kafolatli) pul ishlash|(?:kuniga|har kuni) \d+\s*(?:\$|dollar|so['ʻ]?m)|(?:1xbet|mostbet|melbet|pin-up)\b|гарантированный заработок|заработай \d+|продам\s+(?:аккаунт|товар))"
 CODE = r"\b(?:kod\w*|код\w*|коди|code)\b"
 WHERE = r"\b(?:qayer\w*|qaydan|qanaqa ol\w*|qanday (?:ko['ʻ]?r\w*|yukla\w*|top\w*)|qayerdan|ссылка|где|как (?:найти|смотреть|посмотреть|скачать)|қайда\w*|қалай (?:көру|табу)|қаер\w*|хавола|havola|link|silka)\b"
 TITLE = r"\b(?:nomi|nima nom\w*|qanaqa kino|qaysi kino|название|как называется|что за фильм|аты қандай|қандай кино|номи|қанақа кино)\b"
@@ -26,21 +31,32 @@ PRAISE = r"\b(?:rahmat|raxmat|zo['ʻ]?r|zur|ajoyib|super|klass|gap yo['ʻ]?q|maz
 def normalize(text):
     return str(text or "").casefold().translate(str.maketrans({"’":"'","‘":"'","ʻ":"'","ʼ":"'","`":"'"}))
 
+def is_advertisement(s):
+    # A link, a mention, or a question about ads is not evidence of solicitation.
+    if re.search(r"\?|\b(?:reklama qilmang|reklama tarqatmang|reklama emas|не рекламируйте|не реклама)\b",s):
+        return False
+    return bool(re.search(STRONG_PROMOTION,s) or (re.search(PROMOTION,s) and re.search(LINK,s)))
+
 def classify(text, item):
-    """Only well-understood intents get a public response; all others go to admin."""
+    """Only insults alert admin; clear ads are moderated; uncertain text is ignored."""
     s = normalize(text)
-    if re.search(BAD,s):
-        return "negative", ""
+    if is_advertisement(s):
+        return "spam", ""
+    if re.search(ABUSE,s):
+        return "abuse", ""
+    if re.search(COMPLAINT,s):
+        return "reply", "Noqulaylik uchun uzr. Telegramda @kinozoneqrbot orqali Yordam bo‘limiga yozing."
+
     if not s.strip() or re.fullmatch(r"\s*(?:@[\w.]+\s*)+",s):
         return "ignored", ""
     if re.search(r"https?://|t\.me/|www\.",s):
-        return "review", ""
+        return "ignored", ""
     lang = "kk" if re.search(r"[әғқңөүұі]|\b(?:рахмет|керемет)\b",s) else "ru" if re.search(r"\b(?:код|где|что|как|спасибо|название|ссылка|класс|супер|отлично|круто)\b",s) else "uz"
     code = str(item["code"]) if item else ""
     title = str(item["title"]) if item else ""
     if re.search(CODE,s) or re.search(WHERE,s):
         if not code:
-            return "review", ""
+            return "ignored", ""
         replies = {
             "uz": f"🎬 Kino kodi: {code}. Telegramda @kinozoneqrbot ni ochib, kodni yuboring.",
             "ru": f"🎬 Код фильма: {code}. Откройте @kinozoneqrbot в Telegram и отправьте код.",
@@ -49,11 +65,11 @@ def classify(text, item):
         return "reply", replies[lang]
     if re.search(TITLE,s):
         if not item:
-            return "review", ""
+            return "ignored", ""
         return "reply", {"uz":f"🎬 Kino nomi: {title}. Kodi: {code}.","ru":f"🎬 Название: {title}. Код: {code}.","kk":f"🎬 Кино атауы: {title}. Коды: {code}."}[lang]
     if (re.search(PRAISE,s) and not re.search(r"\?|\b(?:emas|lekin|ammo|но|не|бірақ|емес)\b",s)) or re.fullmatch(r"[\s❤❤️🔥👏😍👍🥰🤩💯😂🤣✨🙌]+",s):
         return "reply", {"uz":"Rahmat! Yoqganidan xursandmiz. 🍿","ru":"Спасибо! Рады, что вам понравилось. 🍿","kk":"Рақмет! Ұнағанына қуаныштымыз. 🍿"}[lang]
-    return "review", ""
+    return "ignored", ""
 
 def post_key(url):
     p = urllib.parse.urlparse(str(url or ""))
@@ -156,17 +172,84 @@ class InstagramComments:
         if not isinstance(data,dict) or data.get("success") is not True or not data.get("id"):
             raise CommentAPIError("Public reply not confirmed")
 
+    def post_action(self,edge,**params):
+        body=json.dumps({"platform":"instagram","user":self.profile,**params},ensure_ascii=False).encode()
+        try:
+            result=self.api(PATH+edge,body,{"Content-Type":"application/json"},timeout=25)
+        except urllib.error.HTTPError as exc:
+            self.backoff(exc)
+            raise
+        if not isinstance(result,dict) or result.get("success") is not True:
+            raise CommentAPIError("Moderation not confirmed")
+        return result
+
+    def warn_ad(self,pid,name,text):
+        if not re.fullmatch(r"[a-z0-9_.]{1,30}",name):
+            raise CommentAPIError("Invalid Instagram username")
+        s=normalize(text)
+        msg="Iltimos, izohlarda reklama tarqatmang."
+        if re.search(r"[әғқңөүұі]",s):msg="Пікірлерде жарнама таратпауыңызды сұраймыз."
+        elif re.search(r"\b(?:подпиш\w*|заработ\w*|закаж\w*|продам|скидк\w*|купите)\b",s):msg="Пожалуйста, не размещайте рекламу в комментариях."
+        # A separate comment in the same thread stays visible when spam is deleted.
+        result=self.post_action("comments/create",post_id=pid,message=f"@{name}, {msg}")
+        if not result.get("id"):raise CommentAPIError("Warning not confirmed")
+
+    def delete_ad(self,cid):
+        self.post_action("comments/delete",comment_id=cid)
+
+    def alert_abuse(self,post,name,text,item):
+        context=f"🎬 {item['title']} · {item['code']}\n" if item else ""
+        notice=f"⚠️ Instagramda haqoratli izoh\n\n{context}👤 @{name[:80]}\n💬 {text[:2000]}\n\n{post['permalink']}"
+        delivered=False
+        for admin in self.bot.admins:
+            try:
+                self.bot.say(admin,notice,disable_web_page_preview=True)
+                delivered=True
+            except Exception as exc:
+                self.bot.report_error("Instagram izohlari",exc)
+        return delivered
+
     def process(self,post,comment,item,budget):
         cid=str(comment.get("id") or "")
         name=author(comment)
-        if not cid or self.known(cid):
-            return True
+        if not cid:return True
+        known=self.known(cid)
+        if known and known["state"]!="spam_warned":return True
         pid=post["id"]
         if not name or name==OWN or comment.get("is_owned_by_me"):
             self.claim(cid,pid,"ignored")
             return True
         text=str(comment.get("text") or "")
         action,message=classify(text,item)
+        if known and action!="spam":
+            self.mark(cid,"spam_changed")
+            return True
+        if action=="spam":
+            # A warning must be acknowledged before permanently deleting the ad.
+            if not known:
+                if budget["reply"]<=0:return False
+                abusive=bool(re.search(ABUSE,normalize(text)))
+                if abusive and budget["alert"]<=0:return False
+                if not self.claim(cid,pid,"spam_warning_sending"):return True
+                budget["reply"]-=1
+                if abusive:
+                    budget["alert"]-=1
+                    self.alert_abuse(post,name,text,item)
+                try:
+                    self.warn_ad(pid,name,text)
+                except Exception as exc:
+                    self.mark(cid,"spam_warning_uncertain")
+                    self.bot.report_error("Instagram izohlari",exc)
+                    raise
+                self.mark(cid,"spam_warned")
+            try:
+                self.delete_ad(cid)
+            except Exception as exc:
+                # The original ID can be rechecked on the next poll; no new warning.
+                self.bot.report_error("Instagram izohlari",exc)
+                raise
+            self.mark(cid,"spam_deleted")
+            return True
         if action=="ignored":
             self.claim(cid,pid,"ignored")
             return True
@@ -192,21 +275,13 @@ class InstagramComments:
                 raise
             self.mark(cid,"replied")
             return True
-        if budget["alert"]<=0:
-            return False
-        if not self.claim(cid,pid,"alerting"):
+        if action!="abuse":
+            self.claim(cid,pid,"ignored")
             return True
+        if budget["alert"]<=0:return False
+        if not self.claim(cid,pid,"alerting"):return True
         budget["alert"]-=1
-        label="⚠️ Instagramda salbiy izoh" if action=="negative" else "💬 Instagramda javob talab qiladigan izoh"
-        context=f"🎬 {item['title']} · {item['code']}\n" if item else ""
-        notice=f"{label}\n\n{context}👤 @{name[:80]}\n💬 {text[:2000]}\n\n{post['permalink']}"
-        delivered=False
-        for admin in self.bot.admins:
-            try:
-                self.bot.say(admin,notice,disable_web_page_preview=True)
-                delivered=True
-            except Exception as exc:
-                self.bot.report_error("Instagram izohlari",exc)
+        delivered=self.alert_abuse(post,name,text,item)
         self.mark(cid,"alerted" if delivered else "alert_failed")
         return True
 
@@ -214,7 +289,7 @@ class InstagramComments:
         self.refresh()
         now=int(time.time())
         with self.catalog.db() as db:
-            recent=db.execute("SELECT count(*) FROM instagram_comments WHERE state IN ('sending','replied','uncertain') AND updated>?",(now-86400,)).fetchone()[0]
+            recent=db.execute("SELECT count(*) FROM instagram_comments WHERE state IN ('sending','replied','uncertain','spam_warning_sending','spam_warning_uncertain','spam_warned','spam_deleted','spam_changed') AND updated>?",(now-86400,)).fetchone()[0]
             posts=db.execute("SELECT * FROM instagram_comment_media ORDER BY scanned,id LIMIT 5").fetchall()
         budget={"reply":max(0,min(MAX_REPLIES,MAX_DAILY_REPLIES-recent)),"alert":MAX_ALERTS}
         for post in posts:
