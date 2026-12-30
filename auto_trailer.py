@@ -21,6 +21,7 @@ from smart_edit import analyze_trailer, SmartEditError
 
 LOG=logging.getLogger("kinozoneqr.auto_trailer")
 BASE="https://api.upload-post.com"
+FOOTER_PNG_B64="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"
 
 
 def configured():
@@ -61,8 +62,8 @@ def font_option():
     return "font=Sans Bold:"
 
 
-def frame_layout(info):
-    """Fit display aspect ratio (including rotation/SAR), never crop or stretch."""
+def frame_layout(info,variant=0,cover=False):
+    """Fit original aspect ratio inside dedicated header/footer bands."""
     stream=next(x for x in info["streams"] if x.get("codec_type")=="video")
     w,h=int(stream["width"]),int(stream["height"])
     if min(w,h)<=0:raise ValueError("Video o‘lchami noto‘g‘ri")
@@ -75,44 +76,68 @@ def frame_layout(info):
     try:
         if round(float(rotation)/90)%2:w,h=h,w
     except (ValueError,TypeError):pass
-    scale=min(1080/w,1920/h)
+    variant=int(variant)%3
+    top_zone,max_h=(365,1120) if cover else ((235,1360),(215,1400),(250,1320))[variant]
+    scale=min(1080/w,max_h/h)
     width=max(2,min(1080,round(w*scale/2)*2))
-    height=max(2,min(1920,round(h*scale/2)*2))
-    top=(1920-height)//2
-    # Keep labels clear of the top/bottom Instagram interface. Place outside
-    # the image when space permits, otherwise use small translucent labels.
-    code_y=max(190,min(550,top-90))
-    handle_y=min(1320,top+height+38)
+    height=max(2,min(max_h,round(h*scale/2)*2))
+    top=top_zone+(max_h-height)//2
+    code_y=top-78
+    handle_y=top+height+22
     return width,height,top,code_y,handle_y
 
 
-def write_brand_text(tmp,code,item=None):
-    (Path(tmp)/"brand_code.txt").write_text(f"Kino kodi: {code}",encoding="utf-8")
-    (Path(tmp)/"brand_handle.txt").write_text("@KinoZoneQr",encoding="utf-8")
-    (Path(tmp)/"brand_hook.txt").write_text("To‘liq kino: @kinozoneqrbot",encoding="utf-8")
+def choose_palette(source,duration,variant):
+    """Select a muted shade from the supplied frame, never obscure the picture."""
+    if variant%3==0:return "0x000000","white"
+    try:
+        raw=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-threads","1","-ss",str(max(0,min(duration-.05,duration*.18))),"-i",str(source),
+            "-frames:v","1","-vf","scale=1:1,format=rgb24","-f","rawvideo","pipe:1"],timeout=8)
+        r,g,b=raw[:3]
+        spread=max(r,g,b)-min(r,g,b)
+        if spread<12:return "0x101318","0xF5F7FA"
+        if g>=r and g>=b:return "0x101C19","0xCFEFDC" if variant%3==1 else "0xF4F8F5"
+        if b>=r and b>=g:return "0x111C2A","0xD8EBFF" if variant%3==1 else "0xF4F8FF"
+        return "0x211719","0xFFE1C9" if variant%3==1 else "0xFFF5F0"
+    except (ValueError,OSError,subprocess.SubprocessError):return "0x101318","white"
 
 
-def picture_filter(info):
-    width,height,top,_,_=frame_layout(info)
+def write_brand_text(tmp,code,item=None,variant=0):
+    label=(f"Kino kodi: {code}",f"Kino kodi: {code}",f"KINO KODI: {code}")[variant%3]
+    (Path(tmp)/"brand_code.txt").write_text(label,encoding="utf-8")
+    (Path(tmp)/"brand_footer.png").write_bytes(base64.b64decode(FOOTER_PNG_B64))
+
+
+def picture_filter(info,variant=0,background="black",cover=False):
+    width,height,top,_,_=frame_layout(info,variant,cover)
     return (f"scale={width}:{height}:flags=lanczos,setsar=1,"
-            f"pad=1080:1920:(ow-iw)/2:{top}:color=black")
+            f"pad=1080:1920:(ow-iw)/2:{top}:color={background}")
 
 
-def brand_label(filename,size,y,spacing=0):
-    return (f"drawtext={font_option()}textfile={filename}:expansion=none:fontcolor=white:"
-            f"fontsize={size}:line_spacing={spacing}:x=(w-tw)/2:y={y}:"
-            "box=1:boxcolor=black@0.72:boxborderw=12")
+def brand_label(filename,size,y,spacing=0,color="white",animate=False):
+    # Only the opening label can fade in subtly; never repeat on segment cuts.
+    fade=":alpha='0.65+0.35*min(t/0.35,1)'" if animate else ""
+    return (f"drawtext={font_option()}textfile={filename}:expansion=none:fontcolor={color}:"
+            f"fontsize={size}:line_spacing={spacing}:x=(w-tw)/2:y={y}"+fade)
 
 
-def branded_filter(info):
-    _,_,_,code_y,handle_y=frame_layout(info)
-    return ",".join([picture_filter(info),"fps=30",
-                     brand_label("brand_code.txt",54,code_y),
-                     brand_label("brand_handle.txt",45,handle_y),
-                     brand_label("brand_hook.txt",34,handle_y+68)])
+def footer_graph(canvas,handle_y,variant,cover=False):
+    # Footer art is transparent and the actual logo is small (about 30px).
+    footer_w=(340,310,360)[variant%3]
+    return (f"[0:v]{canvas}[canvas];[1:v]scale={footer_w}:-2:flags=lanczos[logo];"
+            f"[canvas][logo]overlay=x=(W-w)/2:y={handle_y}:eof_action=repeat[v]")
 
 
-def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,length=None):
+def branded_filter(info,variant=0,palette=("black","white"),animate=False):
+    _,_,_,code_y,handle_y=frame_layout(info,variant)
+    bg,accent=palette
+    size=(58,54,50)[variant%3]
+    canvas=",".join([picture_filter(info,variant,bg),"fps=30",
+                     brand_label("brand_code.txt",size,code_y,color=accent,animate=animate)])
+    return footer_graph(canvas,handle_y,variant)
+
+
+def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,length=None,variant=0,palette=None,animate=False):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     info=probe(source);duration=float(info["format"]["duration"])
     if not any(x.get("codec_type")=="video" for x in info["streams"]):raise ValueError("Video yaroqsiz")
@@ -120,12 +145,13 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
         if not 0.5<=duration<=300:raise ValueError("Treyler 5 daqiqagacha bo‘lishi kerak")
     else:duration=min(float(length),duration-max(0,start or 0))
     if duration<=0:raise ValueError("Video davomiyligi yaroqsiz")
-    write_brand_text(tmp,code,item)
+    write_brand_text(tmp,code,item,variant)
+    palette=palette or choose_palette(source,duration,variant)
     args=["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-threads","2"]
     if start is not None:args.extend(["-ss",str(start)])
-    args.extend(["-i",str(source)])
+    args.extend(["-i",str(source),"-i","brand_footer.png"])
     if length is not None:args.extend(["-t",str(duration)])
-    args.extend(["-filter_threads","1","-vf",branded_filter(info),"-map","0:v:0","-map","0:a:0?",
+    args.extend(["-filter_complex_threads","1","-filter_complex",branded_filter(info,variant,palette,animate),"-map","[v]","-map","0:a:0?",
           "-c:v","libx264","-preset","veryfast","-crf","19","-maxrate","10000k","-bufsize","20000k",
           "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","192k",
           "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)])
@@ -147,18 +173,19 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
     if progress:progress(duration,duration)
 
 
-def brand_supplied(source,output,code,tmp,progress=None,item=None):
-    encode_brand(source,output,code,tmp,progress,item)
+def brand_supplied(source,output,code,tmp,progress=None,item=None,variant=0,palette=None):
+    encode_brand(source,output,code,tmp,progress,item,variant=variant,palette=palette,animate=variant%3==2)
 
 
-def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,render_progress=None):
+def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,render_progress=None,variant=0):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     duration=float(probe(source)["format"]["duration"])
     if not .5<=duration<=300:raise SmartEditError("Treyler 5 daqiqagacha bo‘lishi kerak.")
     plan=analyze_trailer(source,duration,tmp,db_path,analysis_progress)
+    palette=choose_palette(source,duration,variant)
     spans=plan["segments"];total=plan["output_seconds"]
     if len(spans)==1 and spans[0][0]<.1 and abs(spans[0][1]-duration)<.1:
-        brand_supplied(source,output,code,tmp,render_progress,item)
+        brand_supplied(source,output,code,tmp,render_progress,item,variant,palette)
         return plan
     completed=0.;segments=[]
     for i,(a,b) in enumerate(spans):
@@ -166,7 +193,7 @@ def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,rende
         part=tmp/f"smart_part{i}.mp4"
         def local_progress(n,t,base=completed):
             if render_progress:render_progress(min(total,base+n),total)
-        encode_brand(source,part,code,tmp,local_progress,item,a,length)
+        encode_brand(source,part,code,tmp,local_progress,item,a,length,variant,palette,animate=(i==0 and variant%3==2))
         segments.append(part);completed+=length
     manifest=tmp/"smart_segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
@@ -176,9 +203,10 @@ def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,rende
     return plan
 
 
-def render(source,output,code,tmp,progress=None,item=None):
+def render(source,output,code,tmp,progress=None,item=None,variant=0):
     info=probe(source);duration=float(info["format"]["duration"])
     if duration<4:raise ValueError("Video yaroqsiz")
+    palette=choose_palette(source,duration,variant)
     length=min(5.5,duration/7);count=6 if duration>=30 else max(1,min(6,int(duration//5)))
     if count==1:length=min(5.5,duration)
     starts=[max(0,min(duration-length,duration*(0.12+i*0.12))) for i in range(count)]
@@ -186,7 +214,7 @@ def render(source,output,code,tmp,progress=None,item=None):
     for i,start in enumerate(starts):
         if progress:progress(i,count)
         out=Path(tmp)/f"part{i}.mp4"
-        encode_brand(source,out,code,tmp,None,item,start,length)
+        encode_brand(source,out,code,tmp,None,item,start,length,variant,palette,animate=(i==0 and variant%3==2))
         segments.append(out)
         if progress:progress(i+1,count)
     manifest=Path(tmp)/"segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
@@ -210,22 +238,23 @@ def best_cover_time(source,duration,cover_times=None):
     return best[1]
 
 
-def make_cover(source,output,item,tmp,cover_times=None):
+def make_cover(source,output,item,tmp,cover_times=None,variant=0):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     info=probe(source);duration=float(info["format"]["duration"])
-    write_brand_text(tmp,item["code"],item)
+    write_brand_text(tmp,item["code"],item,variant)
     title=item["title"]
-    lines=textwrap.wrap(title,width=22)
-    if len(lines)>3:lines=lines[:3];lines[-1]=lines[-1][:21]+"…"
+    lines=textwrap.wrap(title,width=25)
+    if len(lines)>3:lines=lines[:3];lines[-1]=lines[-1][:24]+"…"
     (tmp/"cover_title.txt").write_text("\n".join(lines),encoding="utf-8")
-    _,_,top,_,_=frame_layout(info)
-    title_y=max(230,min(400,top-185))
-    graph=",".join([picture_filter(info),
-                   brand_label("cover_title.txt",46,title_y,8),
-                   brand_label("brand_code.txt",54,1230),
-                   brand_label("brand_handle.txt",40,1318)])
+    _,_,top,code_y,handle_y=frame_layout(info,variant,cover=True)
+    bg,accent=choose_palette(source,duration,variant)
+    title_y=code_y-155
+    canvas=",".join([picture_filter(info,variant,bg,cover=True),
+                   brand_label("cover_title.txt",40,title_y,5),
+                   brand_label("brand_code.txt",50,code_y,color=accent)])
+    graph=footer_graph(canvas,handle_y,variant,cover=True)
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(best_cover_time(source,duration,cover_times)),"-i",str(source),
-                    "-filter_threads","1","-vf",graph,"-map","0:v:0","-frames:v","1","-threads","1","-q:v","2",str(output)],
+                    "-i","brand_footer.png","-filter_complex_threads","1","-filter_complex",graph,"-map","[v]","-frames:v","1","-threads","1","-q:v","2",str(output)],
                     cwd=tmp,check=True,capture_output=True,timeout=90)
 
 
@@ -418,7 +447,7 @@ class AutoTrailer:
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
             columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
-            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0"),("preview_message","INTEGER DEFAULT 0"),("approved_at","INTEGER DEFAULT 0")):
+            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0"),("preview_message","INTEGER DEFAULT 0"),("approved_at","INTEGER DEFAULT 0"),("style_variant","INTEGER NOT NULL DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
             db.execute("UPDATE trailer_jobs SET stage_index=1,stage_mask=stage_mask|1 WHERE state='await_metadata'")
             db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=stage_mask|31 WHERE state IN ('posting','unknown')")
@@ -427,6 +456,7 @@ class AutoTrailer:
             db.execute("UPDATE trailer_jobs SET state='queued' WHERE state='rendering'")
 
     def start(self):
+        threading.Thread(target=self.refresh_preview_buttons,daemon=True,name="preview-buttons").start()
         threading.Thread(target=self.loop,daemon=True,name="auto-trailer").start()
         threading.Thread(target=self.poll_loop,daemon=True,name="instagram-status").start()
         threading.Thread(target=self.queue_view_loop,daemon=True,name="queue-view").start()
@@ -495,13 +525,51 @@ class AutoTrailer:
             self.wake.set()
         return bool(changed)
 
+    def preview_markup(self,job):
+        return {"inline_keyboard":[[
+            {"text":"📲 Instagramga joylash","callback_data":"approve:"+job["id"]},
+            {"text":"🔄 Qayta ishlash","callback_data":"rework:"+job["id"]},
+            {"text":"❌ Bekor qilish","callback_data":"reject:"+job["id"]}]]}
+
+    def refresh_preview_buttons(self):
+        with self.catalog.db() as db:
+            rows=db.execute("SELECT * FROM trailer_jobs WHERE state='await_approval' AND post_started=0 AND preview_message>0").fetchall()
+        for row in rows:
+            if row["chat"] not in self.bot.admins:continue
+            try:self.bot.api.call("editMessageReplyMarkup",chat_id=row["chat"],message_id=row["preview_message"],reply_markup=self.preview_markup(row))
+            except Exception:LOG.warning("Preview button refresh unavailable")
+
+    def rework(self,job_id,chat):
+        if chat not in self.bot.admins:return False
+        with self.catalog.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT * FROM trailer_jobs WHERE id=? AND chat=? AND state='await_approval' AND post_started=0",(job_id,chat)).fetchone()
+            if not row or not db.execute("SELECT 1 FROM movies WHERE code=?",(row["code"],)).fetchone():return False
+            db.execute("UPDATE trailer_jobs SET state='superseded',updated=?,detail='rework' WHERE id=?",(int(time.time()),job_id))
+            db.execute("""INSERT INTO trailer_jobs(id,code,file_id,file_size,chat,state,updated,filename,hint,archive_chat,archive_message,trailer_file_id,movie_file_size,stage_mask,style_variant)
+                        VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
+                       (str(uuid.uuid4()),row["code"],row["file_id"],row["file_size"],chat,int(time.time()),row["filename"],row["hint"],row["archive_chat"],row["archive_message"],
+                        row["trailer_file_id"],row["movie_file_size"],2 if row["trailer_file_id"] else 0,(int(row["style_variant"])+1)%3))
+        Progress(self,row).finish(f"🔄 Kino {row['code']}: qayta ishlanmoqda.")
+        self.wake.set()
+        return True
+
+    def clear_previous_trailers(self,job):
+        # Preserve previous IDs if removal fails so movie deletion can retry.
+        with self.catalog.db() as db:
+            old=db.execute("SELECT id,archive_chat,trailer_archive_message FROM trailer_jobs WHERE code=? AND state='superseded' AND trailer_archive_message>0",(job["code"],)).fetchall()
+        for row in old:
+            if not row["archive_chat"] or row["trailer_archive_message"]==job["trailer_archive_message"]:continue
+            try:
+                if self.bot.api.call("deleteMessage",chat_id=row["archive_chat"],message_id=row["trailer_archive_message"]) is True:
+                    with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET trailer_archive_message=0 WHERE id=?",(row["id"],))
+            except Exception:LOG.warning("Previous trailer retained in archive")
+
     def send_preview(self,job,item):
         archive=job["archive_chat"] or self.catalog.setting("archive_channel")
         message=job["trailer_archive_message"]
         if not archive or not message:raise OSError("Treyler arxivda topilmadi")
-        markup={"inline_keyboard":[[
-            {"text":"📲 Instagramga joylash","callback_data":"approve:"+job["id"]},
-            {"text":"❌ Bekor qilish","callback_data":"reject:"+job["id"]}]]}
+        markup=self.preview_markup(job)
         caption="🎞 TREYLER TAYYOR — tasdiqlashingiz kutilmoqda\n\n"+instagram_caption(item)
         sent=self.bot.api.call("copyMessage",chat_id=job["chat"],from_chat_id=archive,message_id=message,
                               caption=caption[:1024],reply_markup=markup)
@@ -802,16 +870,16 @@ class AutoTrailer:
                             def render_progress(n,t):
                                 if not self.active(job):raise InterruptedError("Cancelled")
                                 status.set("🎞 Aqlli montaj va watermark",n,t)
-                            plan=smart_brand(source,output,job["code"],tmp,item,self.catalog.path,analysis_progress,render_progress)
+                            plan=smart_brand(source,output,job["code"],tmp,item,self.catalog.path,analysis_progress,render_progress,job["style_variant"])
                             result=f"🎞 Kino {job['code']}: montaj tayyor — {plan['source_seconds']:.0f} soniyadan {plan['output_seconds']:.0f} soniya."
                             if plan["ad_segments"]:result+=f"\nReklama belgisi aniqlangan {plan['ad_segments']} ta bo‘lak olib tashlandi."
                             elif plan["ocr_available"]:result+="\nNamunaviy kadrlarda aniq reklama belgisi topilmadi."
                             else:result+="\nReklama yozuvlarini tekshirish imkoni bo‘lmadi."
                             self.notify(job,result)
-                        else:render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t),item)
+                        else:render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t),item,job["style_variant"])
                         status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
-                        make_cover(source,cover,item,tmp,plan["cover_times"] if plan else None)
+                        make_cover(source,cover,item,tmp,plan["cover_times"] if plan else None,job["style_variant"])
                         status.step(3,True)
                         status.set("🖼 Muqova tayyor",1,1,True)
                         os.replace(output,ready);os.replace(cover,ready_cover)
@@ -844,6 +912,7 @@ class AutoTrailer:
                 try:
                     status.finish(f"👀 Kino {job['code']}: Treyler tayyor. Tasdiqlang.")
                     self.send_preview(fresh,item)
+                    self.clear_previous_trailers(fresh)
                 except Exception as exc:
                     # A timed-out preview may still arrive. Do not approve or publish implicitly.
                     with self.catalog.db() as db:
