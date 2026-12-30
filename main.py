@@ -343,14 +343,9 @@ class Bot:
                     source=str(Path(tmp)/"source.mp4")
                     output=str(Path(tmp)/"trailer.mp4")
                     self.api.download_clip(media["file_id"],source)
-                    subprocess.run(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y",
-                        "-ss",str(start),"-i",source,"-t","20","-map","0:v:0","-map","0:a:0?",
-                        "-vf","scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=30,setsar=1",
-                        "-c:v","libx264","-preset","veryfast","-crf","25","-maxrate","1800k","-bufsize","3600k",
-                        "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","96k","-movflags","+faststart",output],
-                        check=True,timeout=180,capture_output=True)
-                    if not Path(output).exists() or Path(output).stat().st_size<1024 or Path(output).stat().st_size>30*1024*1024:
-                        raise ValueError("Treyler fayli yaroqsiz.")
+                    from auto_trailer import brand_supplied, archive_version
+                    brand_supplied(Path(source),Path(output),code,Path(tmp),item=item)
+                    output=archive_version(Path(output),Path(tmp))
                     sent=self.api.upload_video(chat,output,"🎞 Treyler tayyor!\n\n"+caption)
                     try:
                         self.api.call("copyMessage",chat_id=self.catalog.setting("archive_channel"),from_chat_id=chat,
@@ -359,7 +354,7 @@ class Bot:
                         self.say(chat,"Treyler tayyor, ammo arxivga nusxa yuborilmadi.")
             except Exception as exc:
                 LOG.warning("Trailer failed: %s",type(exc).__name__)
-                self.say(chat,"Treyler tayyorlanmadi. Qisqa MP4 video yuboring va boshlanish vaqtini tekshiring.")
+                self.say(chat,"Treyler tayyorlanmadi. 5 daqiqagacha qisqa MP4 treyler yuboring.")
             finally:
                 self.trailer_lock.release()
         threading.Thread(target=work,daemon=True).start()
@@ -451,7 +446,7 @@ class Bot:
         stage=draft["stage"]
         if stage=="title":return self.say(chat,"🎬 Kino nomini yozing. Yil kerak emas.",reply_markup=keyboard([["❌ Bekor qilish"]]))
         if stage=="genre":return self.say(chat,"🎭 Kino janrini tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
-        if stage=="trailer":return self.say(chat,"🎞 Tarqatishga ruxsatli tayyor treylerni yuboring (5 daqiqagacha). Bot uni kesmaydi, faqat kod va logotip qo‘yadi.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="trailer":return self.say(chat,"🎞 Tarqatishga ruxsatli tayyor treylerni yuboring (5 daqiqagacha). Bot uni kesmaydi, faqat kod va @KinoZoneQr watermark qo‘yadi.",reply_markup=keyboard([["❌ Bekor qilish"]]))
         return self.say(chat,"✅ Treyler qabul qilindi. Endi to‘liq kino faylini yuboring. Avvalgi kino saqlangan bo‘lsa, uning kodini ham yozishingiz mumkin.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def video_media(self,msg):
@@ -503,7 +498,7 @@ class Bot:
                     return self.say(chat,"⚠️ Navbatga qo‘shilmadi. To‘liq kinoni yana yuboring; treyler saqlangan.")
             self.save_draft(uid,{})
             self.pending.pop(uid,None)
-            return self.office(chat,uid,f"✅ Treyler qabul qilindi\n✅ Kino qabul qilindi\n✅ Nom va janr saqlandi\n🔑 Kino kodi: {code}\n🎞 Treylerga kod va logotip qo‘yiladi, keyin Instagramga joylanadi. Jarayon Navbat menyusida ko‘rinadi.")
+            return self.office(chat,uid,f"✅ Treyler qabul qilindi\n✅ Kino qabul qilindi\n✅ Nom va janr saqlandi\n🔑 Kino kodi: {code}\n🎞 Treylerga kod va @KinoZoneQr watermark qo‘yiladi, keyin Instagramga joylanadi. Jarayon Navbat menyusida ko‘rinadi.")
 
     def handle(self, update):
         msg=update.get("message")
@@ -665,16 +660,13 @@ class Bot:
             if mode=="trailer_code":
                 if not self.catalog.get(txt):
                     return self.say(chat,"Kino kodi topilmadi.")
-                return self.prompt(uid,chat,"trailer_media","Tarqatish huquqingiz bor 20 MB gacha video parchasini yuboring. 20 soniyalik vertikal treyler tayyorlanadi. Izohga boshlanish sekundini yozishingiz mumkin (masalan 15).",txt)
+                return self.prompt(uid,chat,"trailer_media","Tarqatish huquqingiz bor 20 MB gacha tayyor treyler yuboring. Kino kodi va @KinoZoneQr watermark qo‘yiladi, video kesilmaydi.",txt)
             if mode=="trailer_media":
                 media=msg.get("video") or msg.get("document")
                 if not media or (msg.get("document") and not (media.get("mime_type") or "").startswith("video/")):
                     return self.say(chat,"Video fayl yuboring.")
-                offset=(msg.get("caption") or "0").strip()
-                if not offset.isdigit() or int(offset)>3600:
-                    return self.say(chat,"Izohga boshlanish sekundini raqam bilan yozing yoki bo‘sh qoldiring.")
                 self.pending.pop(uid,None)
-                return self.trailer(chat,value,media,int(offset))
+                return self.trailer(chat,value,media)
             if mode=="post_code":
                 item=self.catalog.get(txt)
                 if not item:
@@ -770,5 +762,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
