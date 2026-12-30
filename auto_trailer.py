@@ -362,7 +362,7 @@ class AutoTrailer:
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
             columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
-            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0")):
+            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0"),("preview_message","INTEGER DEFAULT 0"),("approved_at","INTEGER DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
             db.execute("UPDATE trailer_jobs SET stage_index=1,stage_mask=stage_mask|1 WHERE state='await_metadata'")
             db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=stage_mask|31 WHERE state IN ('posting','unknown')")
@@ -411,28 +411,71 @@ class AutoTrailer:
             row=db.execute("SELECT * FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
             if not row or row["state"] not in ("failed","cancelled","retry_wait") or row["post_started"]:return False
             if not db.execute("SELECT 1 FROM movies WHERE code=?",(code,)).fetchone():return False
-            db.execute("UPDATE trailer_jobs SET state='queued',attempts=0,next_attempt=0,updated=?,detail='' WHERE id=?",(int(time.time()),row["id"]))
+            db.execute("UPDATE trailer_jobs SET state='queued',approved_at=0,attempts=0,next_attempt=0,updated=?,detail='' WHERE id=?",(int(time.time()),row["id"]))
         self.wake.set();return True
 
     def cancel(self,code):
         with self.catalog.db() as db:
             row=db.execute("SELECT id,state FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
-            if not row or row["state"] not in ("queued","rendering","retry_wait","await_metadata","failed"):return False
+            if not row or row["state"] not in ("queued","rendering","retry_wait","await_metadata","await_approval","approved","failed"):return False
             db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE id=?",(int(time.time()),row["id"]))
         self.wake.set();return True
+
+    def approval_action(self,job_id,chat,approve):
+        if chat not in self.bot.admins:return False
+        with self.catalog.db() as db:
+            row=db.execute("SELECT * FROM trailer_jobs WHERE id=? AND chat=?",(job_id,chat)).fetchone()
+            if not row or row["post_started"]:return False
+            if approve:
+                if row["state"]!="await_approval":return False
+                changed=db.execute("UPDATE trailer_jobs SET state='approved',approved_at=?,updated=? WHERE id=? AND state='await_approval'",
+                                   (int(time.time()),int(time.time()),job_id)).rowcount
+            else:
+                if row["state"] not in ("await_approval","approved"):return False
+                changed=db.execute("UPDATE trailer_jobs SET state='cancelled',updated=?,detail='admin_cancel' WHERE id=? AND state IN ('await_approval','approved')",
+                                   (int(time.time()),job_id)).rowcount
+        if changed:
+            Progress(self,row).finish(f"✅ Kino {row['code']}: Instagramga joylash tasdiqlandi." if approve else f"⏹ Kino {row['code']}: Instagram posti bekor qilindi.")
+            self.wake.set()
+        return bool(changed)
+
+    def send_preview(self,job,item):
+        archive=job["archive_chat"] or self.catalog.setting("archive_channel")
+        message=job["trailer_archive_message"]
+        if not archive or not message:raise OSError("Treyler arxivda topilmadi")
+        markup={"inline_keyboard":[[
+            {"text":"📲 Instagramga joylash","callback_data":"approve:"+job["id"]},
+            {"text":"❌ Bekor qilish","callback_data":"reject:"+job["id"]}]]}
+        caption="🎞 TREYLER TAYYOR — tasdiqlashingiz kutilmoqda\n\n"+instagram_caption(item)
+        sent=self.bot.api.call("copyMessage",chat_id=job["chat"],from_chat_id=archive,message_id=message,
+                              caption=caption[:1024],reply_markup=markup)
+        with self.catalog.db() as db:
+            db.execute("UPDATE trailer_jobs SET preview_message=? WHERE id=?",(sent.get("message_id",0),job["id"]))
+        return sent
+
+    def preview_again(self,code,chat):
+        if chat not in self.bot.admins:return False
+        with self.catalog.db() as db:
+            job=db.execute("SELECT * FROM trailer_jobs WHERE code=? AND chat=? AND state='await_approval' ORDER BY updated DESC,rowid DESC LIMIT 1",(code,chat)).fetchone()
+        if not job:return False
+        item=self.catalog.get(code)
+        if not item:return False
+        try:self.send_preview(job,item);return True
+        except Exception:return False
 
     def queue_content(self):
         with self.catalog.db() as db:
             rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
                 j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state!='superseded'
                 ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
-                WHEN 'retry_wait' THEN 2 WHEN 'failed' THEN 3 WHEN 'await_metadata' THEN 4 WHEN 'unknown' THEN 5 WHEN 'queued' THEN 6 ELSE 7 END,
+                WHEN 'await_approval' THEN 2 WHEN 'approved' THEN 3 WHEN 'retry_wait' THEN 4 WHEN 'failed' THEN 5 WHEN 'await_metadata' THEN 6 WHEN 'unknown' THEN 7 WHEN 'queued' THEN 8 ELSE 9 END,
                 CASE WHEN j.state='queued' THEN j.updated ELSE -j.updated END LIMIT 10""").fetchall()
             counts={r[0]:r[1] for r in db.execute("SELECT state,count(*) FROM trailer_jobs WHERE state!='superseded' GROUP BY state")}
-        labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","await_metadata":"Nom yoki janr kutilmoqda","posting":"Instagramda tekshirilmoqda","published":"Joylandi","failed":"⚠️ Yuklanmay qoldi","unknown":"Natija noaniq","cancelled":"Bekor qilindi","duplicate":"Takroriy kino"}
+        labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","await_metadata":"Nom yoki janr kutilmoqda","posting":"Instagramda tekshirilmoqda","published":"Joylandi","await_approval":"👀 Tasdiqlashingiz kutilmoqda","approved":"Tasdiqlandi, post navbatda","failed":"⚠️ Yuklanmay qoldi","unknown":"Natija noaniq","cancelled":"Bekor qilindi","duplicate":"Takroriy kino"}
         msg=("🛠 Treyler navbati\n📊 Statistika\n"
              f"📥 Ishlanmoqda: {counts.get('rendering',0)} | ⏳ Navbatda: {counts.get('queued',0)}\n"
              f"⚠️ Yuklanmay qolgan: {counts.get('failed',0)+counts.get('retry_wait',0)} | 📝 Ma’lumot kutilmoqda: {counts.get('await_metadata',0)}\n"
+             f"👀 Tasdiq kutilmoqda: {counts.get('await_approval',0)} | ⏳ Tasdiqlangan: {counts.get('approved',0)}\n"
              f"📲 Instagramda: {counts.get('posting',0)} | ✅ Joylangan: {counts.get('published',0)}\n"
              f"❔ Natija noaniq: {counts.get('unknown',0)} | ⏹ Bekor qilingan: {counts.get('cancelled',0)}\n"
              "Har 10 soniyada yangilanadi.")
@@ -450,23 +493,25 @@ class AutoTrailer:
             index=row["stage_index"]
             mask=row["stage_mask"]
             if state=="await_metadata":index=1;mask|=1
-            elif state in ("posting","unknown"):index=5;mask|=31
+            elif state in ("posting","unknown","await_approval","approved"):index=5;mask|=31
             elif state=="published":index=5;mask=63
             elif index<0 and state!="queued":index=0
             if state not in ("duplicate","cancelled") or index>=0:
                 for i,step in enumerate(("Treyler yuklash","Nom va janr kiritildi","Aqlli montaj va watermark","Instagram muqovasi","Arxivga saqlash","Instagramga joylash") if row["trailer_file_id"] else STAGES):
                     done=bool(mask & (1<<i))
                     if i==index and state!="published" and not done:
-                        symbol={"await_metadata":"⚠️","failed":"❌","unknown":"❔","cancelled":"⏹","retry_wait":"⏳","queued":"⏳"}.get(state,"🔄")
+                        symbol={"await_metadata":"⚠️","failed":"❌","unknown":"❔","cancelled":"⏹","retry_wait":"⏳","queued":"⏳","await_approval":"👀","approved":"⏳"}.get(state,"🔄")
                     else:symbol="✅" if done else "⬜"
                     msg+=f"\n{symbol} {step}"+(" — 100%" if done else "")
-                    if i==index and state in ("rendering","posting","retry_wait","await_metadata","failed","unknown") and row["progress_text"]:
+                    if i==index and state in ("rendering","posting","retry_wait","await_metadata","await_approval","approved","failed","unknown") and row["progress_text"]:
                         lines=row["progress_text"].splitlines()
                         if lines and lines[0].startswith("🎬 Kino kodi:"):lines=lines[1:]
                         details="\n".join(lines)[:250]
                         if details:msg+="\n    "+details.replace("\n","\n    ")
             if state=="await_metadata":buttons.append([{"text":f"✏️ {code} ma’lumot","url":f"https://t.me/kinozoneqrbot?start=film_{code}"}])
-            if state in ("queued","rendering","retry_wait","await_metadata","failed"):
+            if state=="await_approval":
+                buttons.append([{"text":f"👀 {code} treylerni ko‘rish","url":f"https://t.me/kinozoneqrbot?start=preview_{code}"}])
+            if state in ("queued","rendering","retry_wait","await_metadata","await_approval","approved","failed"):
                 buttons.append([{"text":f"⏹ {code} bekor qilish","url":f"https://t.me/kinozoneqrbot?start=cancel_{code}"}])
             if state in ("failed","cancelled","retry_wait") and not row["post_started"]:
                 buttons.append([{"text":f"🔄 {code} qayta urinish","url":f"https://t.me/kinozoneqrbot?start=retry_{code}"}])
@@ -736,20 +781,44 @@ class AutoTrailer:
                 if not self.active(job):
                     self.mark(job,"cancelled");return
                 with self.catalog.db() as db:
-                    if not db.execute("UPDATE trailer_jobs SET state='posting',post_started=1,updated=? WHERE id=? AND state='rendering'",(int(time.time()),job["id"])).rowcount:return
-                status.set("📲 Instagramga yuborilmoqda",0,0,True)
+                    if not db.execute("UPDATE trailer_jobs SET state='await_approval',stage_index=5,stage_mask=stage_mask|31,updated=? WHERE id=? AND state='rendering'",
+                                      (int(time.time()),job["id"])).rowcount:return
+                    fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
                 try:
-                    data=submit(output,instagram_caption(item),job["id"],cover)
+                    status.finish(f"👀 Kino {job['code']}: treyler tayyor. Video ostidagi Instagramga joylash tugmasini bosishingiz kutilmoqda.")
+                    self.send_preview(fresh,item)
+                except Exception as exc:
+                    # A timed-out preview may still arrive. Do not approve or publish implicitly.
                     with self.catalog.db() as db:
-                        fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
-                    self.result(fresh,data)
-                except urllib.error.HTTPError as exc:
-                    if exc.code in (400,401,403,413,422,429):
-                        if self.finalize_post(job,"failed",str(exc.code)):
-                            with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET post_started=0 WHERE id=?",(job["id"],))
-                        status.finish(f"⚠️ Kino {job['code']}: Instagram joylanmadi (API {exc.code}). Limit yoki sozlamalarni tekshiring.")
-                    else:LOG.warning("Upload response uncertain; checking status")
-                except Exception:LOG.warning("Upload response uncertain; checking status")
+                        changed=db.execute("UPDATE trailer_jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'retry_wait' END,attempts=attempts+1,next_attempt=?,updated=?,detail=? WHERE id=? AND state='await_approval'",
+                            (int(time.time())+30,int(time.time()),type(exc).__name__,job["id"])).rowcount
+                    if changed:status.finish(f"⚠️ Kino {job['code']}: tayyor videoni yuborishda xato. Navbatni tekshiring; Instagramga joylanmagan.")
+
+    def publish_approved(self,job):
+        if job["state"]!="approved" or not job["approved_at"]:return
+        item=self.catalog.get(job["code"])
+        cache=self.cache_dir();output=cache/(job["id"]+".trailer.mp4");cover=cache/(job["id"]+".cover.jpg")
+        status=Progress(self,job)
+        if not item or not output.is_file() or not cover.is_file():
+            self.mark(job,"failed","preview_artifact_missing")
+            status.finish(f"⚠️ Kino {job['code']}: tayyor fayl topilmadi. Navbatdan qayta urinib, videoni qayta tasdiqlang.")
+            return
+        with self.catalog.db() as db:
+            if not db.execute("UPDATE trailer_jobs SET state='posting',post_started=1,updated=? WHERE id=? AND state='approved' AND approved_at>0",
+                              (int(time.time()),job["id"])).rowcount:return
+        status.set("📲 Instagramga yuborilmoqda",0,0,True)
+        try:
+            data=submit(output,instagram_caption(item),job["id"],cover)
+            with self.catalog.db() as db:
+                fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
+            self.result(fresh,data)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400,401,403,413,422,429):
+                if self.finalize_post(job,"failed",str(exc.code)):
+                    with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET post_started=0,approved_at=0 WHERE id=?",(job["id"],))
+                status.finish(f"⚠️ Kino {job['code']}: Instagram joylanmadi (API {exc.code}). Limit yoki sozlamalarni tekshiring.")
+            else:LOG.warning("Upload response uncertain; checking status")
+        except Exception:LOG.warning("Upload response uncertain; checking status")
 
     def poll_loop(self):
         while True:
@@ -765,10 +834,13 @@ class AutoTrailer:
             try:
                 self.cleanup()
                 with self.catalog.db() as db:
-                    job=db.execute("SELECT * FROM trailer_jobs WHERE state='queued' OR (state='retry_wait' AND next_attempt<=?) ORDER BY updated LIMIT 1",(int(time.time()),)).fetchone()
-                if job:self.process(job)
+                    job=db.execute("SELECT * FROM trailer_jobs WHERE state IN ('queued','approved') OR (state='retry_wait' AND next_attempt<=?) ORDER BY CASE WHEN state='approved' THEN 0 ELSE 1 END,updated LIMIT 1",(int(time.time()),)).fetchone()
+                if job:
+                    if job["state"]=="approved":self.publish_approved(job)
+                    else:self.process(job)
             except Exception as exc:LOG.warning("Trailer worker: %s",type(exc).__name__)
             self.wake.wait(10);self.wake.clear()
+
 
 
 
