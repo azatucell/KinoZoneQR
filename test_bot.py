@@ -1,8 +1,10 @@
 import tempfile
 import unittest
+import subprocess
+import shutil
 from pathlib import Path
 from main import Bot, Catalog, DEFAULT_ARCHIVE, post_text
-from auto_trailer import AutoTrailer, instagram_caption
+from auto_trailer import AutoTrailer, instagram_caption, frame_layout, brand_supplied, make_cover, probe
 from movie_metadata import clean, genres_from_labels
 from smart_edit import promo_card, scene_plan
 
@@ -64,6 +66,22 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(item["year"],0)
         self.assertEqual(item["genre"],"Jangari")
         caption=instagram_caption(item)
+        # Layout checks for portrait, landscape, square and rotated content.
+        for w,h,expected in ((1080,1920,(1080,1920)),(1920,1080,(1080,608)),(1080,1080,(1080,1080))):
+            info={"streams":[{"codec_type":"video","width":w,"height":h}]}
+            self.assertEqual(frame_layout(info)[:2],expected)
+        rotated={"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":90}]}]}
+        self.assertEqual(frame_layout(rotated)[:2],(1080,1920))
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            work=Path(self.temp.name)
+            for w,h in ((180,320),(320,180),(240,240)):
+                source=work/f"source-{w}-{h}.mp4";output=work/f"output-{w}-{h}.mp4";cover=work/f"cover-{w}-{h}.jpg"
+                subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",f"color=c=blue:s={w}x{h}:r=25:d=0.6","-c:v","libx264","-threads","1",str(source)],check=True,timeout=20)
+                brand_supplied(source,output,code,work,item=item)
+                make_cover(source,cover,item,work)
+                for path in (output,cover):
+                    stream=probe(path)["streams"][0]
+                    self.assertEqual((stream["width"],stream["height"]),(1080,1920))
         self.assertEqual(caption.count("#"),5)
         self.assertIn("#JangariKino",caption)
         self.assertIn("@kinozoneqrbot",caption)
