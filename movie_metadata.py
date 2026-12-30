@@ -95,7 +95,7 @@ def title_lookup(title,year=0):
     return {"title":label,"year":y,"genre":", ".join(genres_from_labels(all_labels)),"source":q}
 
 
-def ocr_candidates(source,duration,tmp,db_path):
+def ocr_candidates(source,duration,tmp,db_path,progress=None):
     binary=shutil.which("tesseract")
     env=os.environ.copy()
     if not binary:
@@ -107,8 +107,9 @@ def ocr_candidates(source,duration,tmp,db_path):
     if duration<5: return []
     counts={}
     image=Path(tmp)/"ocr.jpg"
-    for sec in (5,12,20,32,45,60,80,105,135,175,220,270):
-        if sec>=duration*0.25: break
+    stamps=[sec for sec in (5,12,20,32,45,60,80,105,135,175,220,270) if sec<duration*0.25]
+    for index,sec in enumerate(stamps):
+        if progress:progress(index,len(stamps))
         try:
             subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","1","-ss",str(sec),"-i",str(source),"-frames:v","1","-vf","scale=960:-2","-threads","1",str(image)],timeout=20,check=True,capture_output=True)
             txt=subprocess.check_output([binary,str(image),"stdout","-l","eng+rus+uzb","--psm","11"],env=env,timeout=10,stderr=subprocess.DEVNULL).decode(errors="ignore")
@@ -121,10 +122,11 @@ def ocr_candidates(source,duration,tmp,db_path):
             n=norm(c)
             if not n or sum(x.isalpha() for x in n)<5: continue
             counts[n]=(c,counts.get(n,("",0))[1]+1)
+    if progress:progress(len(stamps),len(stamps))
     return [c for c,count in sorted(counts.values(),key=lambda x:(x[1],len(x[0])),reverse=True) if count>=2][:6]
 
 
-def identify(source,info,filename,hint,tmp,db_path,lookup=title_lookup):
+def identify(source,info,filename,hint,tmp,db_path,lookup=title_lookup,progress=None):
     tags=info.get("format",{}).get("tags",{})
     candidates=[]
     for raw in (hint,filename,tags.get("title"),tags.get("TITLE")):
@@ -136,7 +138,7 @@ def identify(source,info,filename,hint,tmp,db_path,lookup=title_lookup):
             if found: return found
         except (OSError,ValueError,KeyError): pass
     duration=float(info.get("format",{}).get("duration") or 0)
-    for c in ocr_candidates(source,duration,tmp,db_path):
+    for c in ocr_candidates(source,duration,tmp,db_path,progress):
         try:
             found=lookup(c,0)
             if found: return found
