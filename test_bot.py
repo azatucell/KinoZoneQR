@@ -119,7 +119,7 @@ class KinoTests(unittest.TestCase):
         self.message(1,"Drama")
         self.message(1,video={"file_id":"clip2","file_size":2000})
         self.message(1,video={"file_id":"movie","file_size":1624439231})
-        self.assertIn("Oldin qo‘shilgan",str(self.api.calls[-1]))
+        self.assertIn("Avval qo‘shilgan",str(self.api.calls[-1]))
         self.assertEqual(len(self.db.latest()),1)
 
     def test_support_and_reply_permissions(self):
@@ -172,9 +172,24 @@ class KinoTests(unittest.TestCase):
         self.message(1,"📢 Ommaviy xabar"); self.message(1,"Test")
         self.assertEqual(self.bot.pending[1][0],"broadcast_confirm")
         self.message(1,"❌ Bekor qilish")
-        self.message(1,"🎬 Kino qo‘shish"); self.message(1,"🗑 Kino o‘chirish"); self.message(1,code)
+        self.message(1,"🎬 Kino qo‘shish"); self.message(1,"🗑 Kino o‘chirish")
+        self.assertIn("Film",str(self.api.calls[-1]))
+        def callback(uid,data):
+            self.bot.handle({"callback_query":{"id":"test","from":{"id":uid},"message":{"chat":{"id":uid},"message_id":10},"data":data}})
+        callback(2,f"movie_del:{code}:0")
+        self.assertNotIn(2,self.bot.pending)
+        callback(1,f"movie_del:{code}:0")
         self.assertIsNotNone(self.db.get(code))
-        self.message(1,"✅ Tasdiqlash"); self.assertIsNone(self.db.get(code))
+        confirm=self.api.calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        callback(1,"movies_del:0")
+        callback(1,confirm)
+        self.assertIsNotNone(self.db.get(code))
+        callback(1,f"movie_del:{code}:0")
+        confirm=self.api.calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        callback(2,confirm)
+        self.assertIsNotNone(self.db.get(code))
+        callback(1,confirm)
+        self.assertIsNone(self.db.get(code))
 
 if __name__=="__main__": unittest.main()
 
