@@ -10,6 +10,9 @@ from smart_edit import promo_card, scene_plan
 
 class FakeAPI:
     def __init__(self): self.calls=[]
+    def upload_animation(self,chat,caption,markup):
+        self.calls.append(("sendAnimationUpload",{"chat_id":chat,"caption":caption,"reply_markup":markup}))
+        return {"animation":{"file_id":"welcome-file-id"}}
     def call(self, method, **params):
         self.calls.append((method, params))
         if method=="getMe": return {"id":99}
@@ -32,6 +35,8 @@ class KinoTests(unittest.TestCase):
 
     def test_roles_and_only_start(self):
         self.message(1,"/start")
+        self.assertEqual(self.api.calls[-1][0],"sendAnimationUpload")
+        self.assertIn("Maroqli tomosha",self.api.calls[-1][1]["caption"])
         self.assertIn("⚙️ Admin ofis",str(self.api.calls[-1]))
         self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
         self.message(1,"⚙️ Admin ofis")
@@ -41,6 +46,8 @@ class KinoTests(unittest.TestCase):
         self.message(1,"🎬 Kino qo‘shish")
         self.assertIn("🗑 Kino o‘chirish",str(self.api.calls[-1]))
         self.message(2,"/start")
+        self.assertEqual(self.api.calls[-1][0],"sendAnimation")
+        self.assertEqual(self.api.calls[-1][1]["animation"],"welcome-file-id")
         self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
         self.assertNotIn("Admin ofis",str(self.api.calls[-1]))
         self.message(2,"/admin")
