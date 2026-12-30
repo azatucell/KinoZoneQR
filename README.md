@@ -22,3 +22,12 @@ Telegram file_id ishlatiladi, serverda kino fayli saqlanmaydi.
 
 ## Test
 `python -m unittest -v` — 5 ta lokal test, real Telegram token talab qilinmaydi.
+
+## Qo‘shimcha admin imkoniyatlari
+- /admin — tugmali boshqaruv paneli.
+- /channel @kanal — majburiy obuna; yopiq kanal uchun /channel -100... | https://t.me/+...
+- /archive -100... — kino nusxalarini arxiv kanaliga yuborish.
+- Har ikkala kanalda bot administrator bo‘lishi kerak, arxivda post yuborish huquqi talab qilinadi.
+- /channel off va /archive off — tegishli sozlamani o‘chiradi.
+- /broadcast matn — oldindan ko‘rish; /confirm — yuborish, /cancel — bekor qilish.
+- /post KOD — Instagram uchun matn va bot deep-link. Instagramga post o‘z-o‘zidan joylanmaydi.
