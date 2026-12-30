@@ -103,6 +103,10 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
                     except ValueError:continue
                     progress(max(0,min(elapsed,duration)),duration)
             if proc.wait()!=0:raise OSError("Treylerga ishlov berilmadi")
+        except BaseException:
+            if proc.poll() is None:proc.kill()
+            proc.wait()
+            raise
         finally:timer.cancel()
     if not output.exists() or not 1000<output.stat().st_size<300*1024*1024:raise ValueError("Treyler fayli yaroqsiz")
     if progress:progress(duration,duration)
