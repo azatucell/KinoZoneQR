@@ -1,7 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
-from main import Bot, Catalog, DEFAULT_ARCHIVE
+from main import Bot, Catalog, DEFAULT_ARCHIVE, post_text
+from auto_trailer import AutoTrailer
+from movie_metadata import clean, genres_from_labels
 
 class FakeAPI:
     def __init__(self): self.calls=[]
@@ -48,6 +50,19 @@ class KinoTests(unittest.TestCase):
         self.message(2,"/start "+code)
         self.assertEqual(self.api.calls[-1][0],"sendVideo")
         self.assertEqual(self.db.get(code)["views"],1)
+        self.bot.auto_trailer=AutoTrailer(self.bot,post_text)
+        self.message(1,"➕ Kino qo‘shish")
+        self.message(1,video={"file_id":"unnamed","file_name":"Film.2020.mp4"})
+        with self.db.db() as db:
+            job=db.execute("SELECT * FROM trailer_jobs").fetchone()
+            self.assertEqual(job["filename"],"Film.2020.mp4")
+            self.assertEqual(self.db.get(job["code"])["metadata_state"],"pending")
+        self.bot.auto_trailer.mark(job,"await_metadata")
+        self.assertTrue(self.bot.auto_trailer.correct(job["code"],"Film",2020,"Jangari"))
+        self.assertEqual(self.db.get(job["code"])["genre"],"Jangari")
+        self.assertEqual(clean("The.Matrix.1999.1080p.mkv"),("The Matrix",1999))
+        self.assertEqual(genres_from_labels(["action film","comedy film"]),["Komediya","Jangari"])
+
 
     def test_support_and_reply_permissions(self):
         self.message(2,"💬 Yordam")
