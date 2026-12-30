@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from main import Bot, Catalog, DEFAULT_ARCHIVE, post_text
-from auto_trailer import AutoTrailer
+from auto_trailer import AutoTrailer, instagram_caption
 from movie_metadata import clean, genres_from_labels
 
 class FakeAPI:
@@ -58,6 +58,10 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(item["title"],"Original")
         self.assertEqual(item["year"],0)
         self.assertEqual(item["genre"],"Jangari")
+        caption=instagram_caption(item)
+        self.assertEqual(caption.count("#"),5)
+        self.assertIn("#JangariKino",caption)
+        self.assertIn("@kinozoneqrbot",caption)
         self.message(2,"/start "+code)
         self.assertEqual(self.api.calls[-1][0],"sendVideo")
         self.assertEqual(self.api.calls[-1][1]["video"],"movie")
@@ -117,4 +121,5 @@ class KinoTests(unittest.TestCase):
         self.message(1,"✅ Tasdiqlash"); self.assertIsNone(self.db.get(code))
 
 if __name__=="__main__": unittest.main()
+
 
