@@ -22,6 +22,9 @@ INSTAGRAM = "https://instagram.com/kinozoneqr"
 BOT_USERNAME = "kinozoneqrbot"
 DEFAULT_ARCHIVE = "-1005973142233"
 TRAILER_LIMIT = 20 * 1024 * 1024
+LANGUAGES = {"🇺🇿 O‘zbekcha":"uz","🇷🇺 Русский":"ru","🇰🇿 Қазақша":"kk"}
+LANGUAGE_LABELS = {v:k for k,v in LANGUAGES.items()}
+RELEASE_TYPES = {"🎬 Kino":"movie","📺 Serial":"series"}
 
 
 class Catalog:
@@ -35,6 +38,13 @@ class Catalog:
                 kind TEXT NOT NULL CHECK(kind IN ('video','document','link')),
                 payload TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS episodes (
+                code TEXT NOT NULL, number INTEGER NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('video','document')),
+                payload TEXT NOT NULL, media_unique_id TEXT DEFAULT '',
+                archive_chat TEXT DEFAULT '', archive_message INTEGER DEFAULT 0,
+                PRIMARY KEY(code,number));
+            CREATE TABLE IF NOT EXISTS retired_codes (code TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tickets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -43,9 +53,11 @@ class Catalog:
                 id INTEGER PRIMARY KEY, seen TEXT DEFAULT CURRENT_TIMESTAMP);
             """)
             columns={r[1] for r in db.execute("PRAGMA table_info(movies)")}
-            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''"),("media_unique_id","TEXT DEFAULT ''")):
+            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''"),("media_unique_id","TEXT DEFAULT ''"),("language","TEXT DEFAULT ''"),("release_type","TEXT NOT NULL DEFAULT 'movie'"),("episode_total","INTEGER NOT NULL DEFAULT 1")):
                 if name not in columns: db.execute(f"ALTER TABLE movies ADD COLUMN {name} {definition}")
 
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
+                db.execute("INSERT OR IGNORE INTO retired_codes SELECT DISTINCT j.code FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE m.code IS NULL")
             ticket_columns={r[1] for r in db.execute("PRAGMA table_info(tickets)")}
             if "body" not in ticket_columns:db.execute("ALTER TABLE tickets ADD COLUMN body TEXT DEFAULT ''")
             if "archive_message" not in ticket_columns:db.execute("ALTER TABLE tickets ADD COLUMN archive_message INTEGER DEFAULT 0")
@@ -53,7 +65,10 @@ class Catalog:
     def duplicate(self,media):
         with self.db() as db:
             uid=media.get("file_unique_id","")
-            return db.execute("SELECT code,title FROM movies WHERE payload=? OR (media_unique_id!='' AND media_unique_id=?) LIMIT 1",(media["file_id"],uid)).fetchone()
+            return db.execute("""SELECT code,title FROM movies WHERE payload=? OR (media_unique_id!='' AND media_unique_id=?)
+                UNION ALL SELECT m.code,m.title FROM episodes e JOIN movies m ON m.code=e.code
+                WHERE e.payload=? OR (e.media_unique_id!='' AND e.media_unique_id=?) LIMIT 1""",
+                (media["file_id"],uid,media["file_id"],uid)).fetchone()
 
     def set_unique(self,code,media):
         if media.get("file_unique_id"):
@@ -119,7 +134,11 @@ class Catalog:
         with self.db() as db:
             db.execute("INSERT OR IGNORE INTO users(id) VALUES (?)", (uid,))
 
-    def add(self, title, kind, payload, code=None):
+    def add(self, title, kind, payload, code=None,language="",release_type="movie",episode_total=1):
+        if language not in ("",*LANGUAGE_LABELS) or release_type not in ("movie","series") or not 1<=episode_total<=999:
+            raise ValueError("Kino ma’lumoti noto‘g‘ri.")
+        if release_type=="movie":episode_total=1
+        if release_type=="series" and (episode_total<2 or kind=="link"):raise ValueError("Serial ma’lumoti noto‘g‘ri.")
         title = title.strip()
         if not title or len(title) > 200 or not payload or kind not in {"video","document","link"}:
             raise ValueError("Ma'lumot noto‘g‘ri.")
@@ -131,16 +150,18 @@ class Catalog:
             raise ValueError("Kod 5–8 raqam bo‘lishi kerak.")
         with self.db() as db:
             if code:
+                if db.execute("SELECT 1 FROM retired_codes WHERE code=?",(code,)).fetchone():raise ValueError("Bu kod band.")
                 try:
-                    db.execute("INSERT INTO movies(code,title,kind,payload) VALUES(?,?,?,?)",
-                               (code,title,kind,payload))
+                    db.execute("INSERT INTO movies(code,title,kind,payload,language,release_type,episode_total) VALUES(?,?,?,?,?,?,?)",
+                               (code,title,kind,payload,language,release_type,episode_total))
                     return code
                 except sqlite3.IntegrityError as exc:
                     raise ValueError("Bu kod band.") from exc
             for _ in range(100):
                 candidate = str(10000 + secrets.randbelow(90000))
-                cursor = db.execute("INSERT OR IGNORE INTO movies(code,title,kind,payload) VALUES(?,?,?,?)",
-                                    (candidate,title,kind,payload))
+                if db.execute("SELECT 1 FROM retired_codes WHERE code=?",(candidate,)).fetchone():continue
+                cursor = db.execute("INSERT OR IGNORE INTO movies(code,title,kind,payload,language,release_type,episode_total) VALUES(?,?,?,?,?,?,?)",
+                                    (candidate,title,kind,payload,language,release_type,episode_total))
                 if cursor.rowcount:
                     return candidate
         raise RuntimeError("Kod yaratib bo‘lmadi.")
@@ -148,6 +169,48 @@ class Catalog:
     def get(self, code):
         with self.db() as db:
             return db.execute("SELECT * FROM movies WHERE code=?", (code,)).fetchone()
+
+    def episode_rows(self,code):
+        with self.db() as db:
+            return db.execute("""SELECT 1 AS number,kind,payload FROM movies WHERE code=? AND release_type='series'
+                UNION ALL SELECT number,kind,payload FROM episodes WHERE code=? ORDER BY number""",(code,code)).fetchall()
+
+    def series_page(self,page,size=8):
+        with self.db() as db:
+            total=db.execute("SELECT count(*) FROM movies WHERE release_type='series'").fetchone()[0]
+            pages=max(1,(total+size-1)//size);page=max(0,min(page,pages-1))
+            rows=db.execute("""SELECT m.code,m.title,m.episode_total,1+(SELECT count(*) FROM episodes e WHERE e.code=m.code) AS uploaded
+                FROM movies m WHERE m.release_type='series' ORDER BY m.created_at DESC,m.code DESC LIMIT ? OFFSET ?""",(size,page*size)).fetchall()
+        return rows,page,pages
+
+    def add_episode(self,code,number,kind,media,archive,message):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            item=db.execute("SELECT * FROM movies WHERE code=? AND release_type='series'",(code,)).fetchone()
+            next_num=db.execute("SELECT coalesce(max(number),1)+1 FROM episodes WHERE code=?",(code,)).fetchone()[0]
+            if not item or number!=next_num or number>item["episode_total"]:return False
+            uid=media.get("file_unique_id","")
+            if db.execute("""SELECT 1 FROM movies WHERE payload=? OR (media_unique_id!='' AND media_unique_id=?)
+                UNION ALL SELECT 1 FROM episodes WHERE payload=? OR (media_unique_id!='' AND media_unique_id=?) LIMIT 1""",
+                (media["file_id"],uid,media["file_id"],uid)).fetchone():return False
+            db.execute("INSERT INTO episodes(code,number,kind,payload,media_unique_id,archive_chat,archive_message) VALUES(?,?,?,?,?,?,?)",
+                       (code,number,kind,media["file_id"],uid,str(archive),int(message)))
+            return True
+
+    def prepare_archive_delete(self,code):
+        # Commit cancellation before touching archive so the worker cannot submit after this step.
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM movies WHERE code=?",(code,)).fetchone():return None
+            refs={(r[0],r[1]) for r in db.execute("SELECT archive_chat,archive_message FROM episodes WHERE code=? AND archive_message>0",(code,)) if r[0]}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
+                if db.execute("SELECT 1 FROM trailer_jobs WHERE code=? AND state='posting'",(code,)).fetchone():return None
+                db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE code=? AND state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','failed')",(int(time.time()),code))
+                for r in db.execute("SELECT archive_chat,archive_message,trailer_archive_message FROM trailer_jobs WHERE code=?",(code,)):
+                    if r[0]:
+                        for mid in r[1:]:
+                            if mid:refs.add((r[0],mid))
+            return sorted(refs)
 
     def viewed(self, code):
         with self.db() as db:
@@ -177,7 +240,10 @@ class Catalog:
                 if db.execute("SELECT 1 FROM trailer_jobs WHERE code=? AND state='posting'",(code,)).fetchone():
                     return False
                 db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE code=? AND state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','failed')",(int(time.time()),code))
-            return bool(db.execute("DELETE FROM movies WHERE code=?", (code,)).rowcount)
+            db.execute("DELETE FROM episodes WHERE code=?",(code,))
+            removed=bool(db.execute("DELETE FROM movies WHERE code=?", (code,)).rowcount)
+            if removed:db.execute("INSERT OR IGNORE INTO retired_codes(code) VALUES (?)",(code,))
+            return removed
 
     def stats(self):
         with self.db() as db:
@@ -262,13 +328,14 @@ def admin_menu():
 
 
 def movie_menu():
-    return keyboard([["➕ Kino qo‘shish","🗑 Kino o‘chirish","⬅️ Admin ofis"]])
+    return keyboard([["➕ Kino qo‘shish","➕ Qism qo‘shish","🗑 Kino o‘chirish"],["⬅️ Admin ofis"]])
 
 
 def movie_title(row):
     year=row["year"] if "year" in row.keys() else 0
     genre=row["genre"] if "genre" in row.keys() else ""
-    return f"🎬 {row['title']}"+(f" ({year})" if year else "")+(f"\n🎭 Janr: {genre}" if genre else "")
+    lang=LANGUAGE_LABELS.get(row["language"],"Ko‘rsatilmagan") if "language" in row.keys() else "Ko‘rsatilmagan"
+    return f"🎬 {row['title']}"+(f" ({year})" if year else "")+f"\nTili: {lang}"+(f"\n🎭 Janr: {genre}" if genre else "")
 
 
 def post_text(row):
@@ -392,6 +459,7 @@ class Bot:
             return self.say(chat, "❌ Kino topilmadi.")
         if item["metadata_state"]=="pending":
             return self.say(chat,"🎞 Kino tayyorlanmoqda.")
+        if item["release_type"]=="series":return self.show_episode(chat,code,1)
         title = movie_title(item)+f"\n🔑 Kod: {code}"
         if item["kind"] == "link":
             url=item["payload"]
@@ -416,6 +484,110 @@ class Bot:
             method = "sendVideo" if item["kind"] == "video" else "sendDocument"
             self.api.call(method, chat_id=chat, **{item["kind"]:item["payload"]}, caption=title)
         self.catalog.viewed(code)
+
+    def show_episode(self,chat,code,number):
+        item=self.catalog.get(code)
+        if not item or item["release_type"]!="series" or item["metadata_state"]=="pending":
+            return self.say(chat,"Serial topilmadi.")
+        rows=self.catalog.episode_rows(code)
+        numbers=[r["number"] for r in rows]
+        if number not in numbers:return self.say(chat,"Qism hali yuklanmagan.")
+        i=numbers.index(number);row=rows[i]
+        text=movie_title(item)+f"\n🎞 Qism: {number}/{item['episode_total']}\n🔑 Kino kodi: {code}"
+        nav=[]
+        if i>0:nav.append({"text":f"◀️ {numbers[i-1]}-qism","callback_data":f"ep:{code}:{numbers[i-1]}"})
+        if i+1<len(numbers):nav.append({"text":f"{numbers[i+1]}-qism ▶️","callback_data":f"ep:{code}:{numbers[i+1]}"})
+        buttons=([nav] if nav else [])+[[{"text":"📋 Barcha qismlar","callback_data":f"eps:{code}:0"}]]
+        method="sendVideo" if row["kind"]=="video" else "sendDocument"
+        self.api.call(method,chat_id=chat,**{row["kind"]:row["payload"]},caption=text,reply_markup={"inline_keyboard":buttons})
+        self.catalog.viewed(code)
+
+    def episode_panel(self,chat,code,page=0,mid=None):
+        item=self.catalog.get(code)
+        if not item or item["release_type"]!="series" or item["metadata_state"]=="pending":return self.say(chat,"Serial topilmadi.")
+        rows=self.catalog.episode_rows(code)
+        pages=max(1,(len(rows)+11)//12);page=max(0,min(page,pages-1))
+        buttons=[{"text":f"{r['number']}-qism","callback_data":f"ep:{code}:{r['number']}"} for r in rows[page*12:page*12+12]]
+        grid=[buttons[i:i+3] for i in range(0,len(buttons),3)]
+        nav=[]
+        if page>0:nav.append({"text":"◀️","callback_data":f"eps_page:{code}:{page-1}"})
+        if page+1<pages:nav.append({"text":"▶️","callback_data":f"eps_page:{code}:{page+1}"})
+        if nav:grid.append(nav)
+        text=f"{movie_title(item)}\nQismlar: {len(rows)}/{item['episode_total']}\n\n{page+1}/{pages}"
+        markup={"inline_keyboard":grid}
+        if mid:
+            try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
+            except APIError:return
+        return self.say(chat,text,reply_markup=markup)
+
+    def series_panel(self,chat,uid,page=0,mid=None):
+        if uid not in self.admins or chat!=uid:return
+        self.office_users.add(uid);self.pending[uid]=("series_list","")
+        rows,page,pages=self.catalog.series_page(page)
+        text="Serialni tanlang." if rows else "Seriallar yo‘q."
+        buttons=[[{"text":f"{r['title'][:45]} · {r['uploaded']}/{r['episode_total']}","callback_data":f"series_add:{r['code']}"}] for r in rows]
+        nav=[]
+        if page>0:nav.append({"text":"◀️","callback_data":f"series_list:{page-1}"})
+        if page+1<pages:nav.append({"text":"▶️","callback_data":f"series_list:{page+1}"})
+        if rows:text+=f"\n\n{page+1}/{pages}"
+        if nav:buttons.append(nav)
+        markup={"inline_keyboard":buttons}
+        if mid:
+            try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
+            except APIError:return
+        return self.say(chat,text,reply_markup=markup)
+
+    def episode_prompt(self,chat,uid,code,notice=""):
+        if uid not in self.admins:return
+        item=self.catalog.get(code)
+        if not item or item["release_type"]!="series":return self.movie_office(chat,uid,"Serial topilmadi.")
+        rows=self.catalog.episode_rows(code)
+        number=rows[-1]["number"]+1
+        if number>item["episode_total"]:return self.movie_office(chat,uid,(notice+"\n" if notice else "")+"Barcha qismlar yuklangan.")
+        self.office_users.add(uid)
+        return self.prompt(uid,chat,"series_upload",(notice+"\n" if notice else "")+f"{item['title']} — {number}-qismni yuboring.",(code,number))
+
+    def upload_episode(self,chat,uid,value,msg):
+        code,number=value
+        item=self.catalog.get(code)
+        if not item or item["release_type"]!="series":return self.movie_office(chat,uid,"Serial topilmadi.")
+        rows=self.catalog.episode_rows(code)
+        if number!=rows[-1]["number"]+1 or number>item["episode_total"]:return self.episode_prompt(chat,uid,code)
+        kind,media=self.video_media(msg)
+        if not media:return self.say(chat,"Video faylini yuboring.")
+        if self.catalog.duplicate(media):return self.say(chat,"Bu video avval yuklangan.")
+        archive=self.catalog.setting("archive_channel")
+        if not archive:return self.say(chat,"Arxiv sozlanmagan.")
+        try:
+            sent=self.api.call("sendVideo" if kind=="video" else "sendDocument",chat_id=archive,
+                **{kind:media["file_id"]},caption=f"🎬 KINO ARXIVI\n{movie_title(item)}\n🎞 Qism: {number}/{item['episode_total']}\n🔑 Kino kodi: {code}")
+            mid=sent.get("message_id")
+            if not mid:raise APIError("Arxiv xabari tasdiqlanmadi")
+        except APIError:return self.say(chat,"Arxivga saqlanmadi. Qayta yuboring.")
+        if not self.catalog.add_episode(code,number,kind,media,archive,mid):
+            try:self.api.call("deleteMessage",chat_id=archive,message_id=mid)
+            except APIError:pass
+            return self.episode_prompt(chat,uid,code,"Qism saqlanmadi.")
+        return self.episode_prompt(chat,uid,code,f"✅ {number}-qism saqlandi.")
+
+    def delete_with_archive(self,code):
+        if not self.trailer_lock.acquire(blocking=False):
+            return "Treyler tayyorlanmoqda. Keyinroq urinib ko‘ring."
+        try:
+            refs=self.catalog.prepare_archive_delete(code)
+            if refs is None:return "Kino topilmadi yoki Instagramga yuklanmoqda."
+            failed=[]
+            for archive,mid in refs:
+                try:
+                    if self.api.call("deleteMessage",chat_id=archive,message_id=mid) is not True:failed.append((archive,mid))
+                except APIError:failed.append((archive,mid))
+            if failed:
+                from auto_trailer import delete_archived_messages
+                if not delete_archived_messages(failed):
+                    return "Arxivdagi barcha fayllar o‘chirilmadi. Bot huquqlarini tekshirib, qayta urining."
+            if not self.catalog.delete(code):return "Kino o‘chirilmadi."
+            return "✅ Kino bot va arxivdan o‘chirildi." if refs else "✅ Kino o‘chirildi. Arxivda bog‘langan fayl yo‘q."
+        finally:self.trailer_lock.release()
 
     def listing(self, chat, rows):
         if not rows:
@@ -462,7 +634,7 @@ class Bot:
         if not item:return self.delete_panel(chat,uid,page,mid,"Kino topilmadi.")
         nonce=secrets.token_hex(6)
         self.pending[uid]=("delete_confirm",(code,nonce,page))
-        text=f"🗑 {item['title']}\n\nKinoni o‘chirishni tasdiqlaysizmi?"
+        text=f"🗑 {item['title']}\n\nKino va arxivdagi fayllari o‘chirilsinmi?"
         markup={"inline_keyboard":[[{"text":"✅ O‘chirish","callback_data":f"movie_ok:{code}:{nonce}"},
                                     {"text":"❌ Bekor qilish","callback_data":f"movies_del:{page}"}]]}
         if mid:
@@ -545,13 +717,19 @@ class Bot:
         self.catalog.set_setting(f"upload_draft:{uid}",json.dumps(draft,ensure_ascii=False))
 
     def draft_prompt(self,chat,uid,draft):
+        # Existing drafts survive new fields and resume the saved media step.
+        if draft["stage"] in ("genre","trailer","movie") and "language" not in draft:
+            draft["resume_stage"]=draft["stage"];draft["stage"]="language"
         self.save_draft(uid,draft)
         self.pending[uid]=("new_flow","")
         stage=draft["stage"]
         if stage=="title":return self.say(chat,"Kino nomini yozing.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="language":return self.say(chat,"Tilni tanlang.",reply_markup=keyboard([list(LANGUAGES),["❌ Bekor qilish"]]))
+        if stage=="release_type":return self.say(chat,"Turini tanlang.",reply_markup=keyboard([list(RELEASE_TYPES),["❌ Bekor qilish"]]))
+        if stage=="episode_total":return self.say(chat,"Qismlar sonini yozing (2–999).",reply_markup=keyboard([["❌ Bekor qilish"]]))
         if stage=="genre":return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
         if stage=="trailer":return self.say(chat,"Treyler yuboring (5 daqiqagacha).",reply_markup=keyboard([["❌ Bekor qilish"]]))
-        return self.say(chat,"To‘liq kinoni yoki mavjud kino kodini yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        return self.say(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yoki mavjud kino kodini yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def video_media(self,msg):
         kind="video" if msg.get("video") else "document"
@@ -567,7 +745,21 @@ class Bot:
         stage=draft["stage"]
         if stage=="title":
             if not txt or len(txt)>160:return self.say(chat,"Kino nomini yozing (160 belgigacha).")
-            draft.update(stage="genre",title=txt)
+            draft.update(stage="language",title=txt)
+            return self.draft_prompt(chat,uid,draft)
+        if stage=="language":
+            if txt not in LANGUAGES:return self.draft_prompt(chat,uid,draft)
+            draft.update(stage="release_type",language=LANGUAGES[txt])
+            return self.draft_prompt(chat,uid,draft)
+        if stage=="release_type":
+            if txt not in RELEASE_TYPES:return self.draft_prompt(chat,uid,draft)
+            draft["release_type"]=RELEASE_TYPES[txt]
+            if draft["release_type"]=="series":draft["stage"]="episode_total"
+            else:draft.update(stage=draft.pop("resume_stage","genre"),episode_total=1)
+            return self.draft_prompt(chat,uid,draft)
+        if stage=="episode_total":
+            if not txt.isascii() or not txt.isdigit() or len(txt)>3 or not 2<=int(txt)<=999:return self.draft_prompt(chat,uid,draft)
+            draft.update(stage=draft.pop("resume_stage","genre"),episode_total=int(txt))
             return self.draft_prompt(chat,uid,draft)
         if stage=="genre":
             if txt not in GENRES:return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
@@ -582,18 +774,22 @@ class Bot:
         if stage=="movie":
             if not self.auto_trailer:return self.say(chat,"⚠️ Treyler xizmati sozlanmagan.")
             # Re-use a previously uploaded movie when its safe unpublished job is awaiting correction.
-            if CODE.fullmatch(txt):
+            if CODE.fullmatch(txt) and draft.get("release_type")!="series":
+                existing=self.catalog.get(txt)
+                if not existing or existing["release_type"]!="movie":return self.say(chat,"To‘liq kinoni yuboring.")
                 if not self.auto_trailer.queue_existing(txt,draft["title"],draft["genre"],draft["trailer"],chat):
                     return self.say(chat,"To‘liq kinoni yuboring.")
                 code=txt
+                with self.catalog.db() as db:db.execute("UPDATE movies SET language=? WHERE code=?",(draft.get("language",""),code))
             else:
                 kind,media=self.video_media(msg)
-                if not media:return self.say(chat,"To‘liq kinoni yuboring.")
+                if not media:return self.say(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yuboring.")
                 if media["file_id"]==draft["trailer"]["file_id"] or (media.get("file_unique_id") and media.get("file_unique_id")==draft["trailer"].get("file_unique_id")):
                     return self.say(chat,"To‘liq kinoni yuboring.")
                 previous=self.catalog.duplicate(media)
                 if previous:return self.say(chat,f"Avval qo‘shilgan. Kodi: {previous['code']}")
-                code=self.catalog.add(draft["title"],kind,media["file_id"])
+                code=self.catalog.add(draft["title"],kind,media["file_id"],language=draft.get("language",""),
+                    release_type=draft.get("release_type","movie"),episode_total=draft.get("episode_total",1))
                 self.catalog.set_unique(code,media)
                 self.catalog.update_metadata(code,draft["title"],0,draft["genre"],"manual")
                 try:self.auto_trailer.queue(code,media,chat,archive=self.catalog.setting("archive_channel"),trailer=draft["trailer"])
@@ -602,6 +798,8 @@ class Bot:
                     return self.say(chat,"⚠️ Kinoni qayta yuboring.")
             self.save_draft(uid,{})
             self.pending.pop(uid,None)
+            if draft.get("release_type")=="series":
+                return self.episode_prompt(chat,uid,code,f"✅ 1-qism saqlandi. Kino kodi: {code}\nTreyler savatga qo‘shildi.")
             return self.office(chat,uid,f"✅ Savatga qo‘shildi\n🔑 Kino kodi: {code}")
 
     def handle(self, update):
@@ -611,6 +809,21 @@ class Bot:
             msg=callback.get("message") or {}
             chat=msg.get("chat",{}).get("id")
             data=callback.get("data","")
+            series_match=re.fullmatch(r"series_list:([0-9]{1,9})|series_add:([0-9]{5,8})",data)
+            episode_match=re.fullmatch(r"(ep|eps|eps_page):([0-9]{5,8}):([0-9]{1,4})",data)
+            if series_match or episode_match:
+                try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"])
+                except APIError:pass
+                if uid!=chat:return
+                if series_match:
+                    if uid not in self.admins:return
+                    page,code=series_match.groups()
+                    if code:return self.episode_prompt(chat,uid,code)
+                    return self.series_panel(chat,uid,int(page),msg.get("message_id"))
+                if not self.check_channel(uid,chat):return
+                action,code,n=episode_match.groups()
+                if action=="ep":return self.show_episode(chat,code,int(n))
+                return self.episode_panel(chat,code,int(n),msg.get("message_id") if action=="eps_page" else None)
             movie_match=re.fullmatch(r"movies_del:([0-9]{1,9})|movie_del:([0-9]{5,8}):([0-9]{1,9})|movie_ok:([0-9]{5,8}):([a-f0-9]{12})|movie_exit",data)
             if movie_match:
                 try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"])
@@ -632,7 +845,7 @@ class Bot:
                 if mode!="delete_confirm" or not isinstance(value,tuple) or value[:2]!=(confirm_code,nonce):
                     return self.delete_panel(chat,uid,mid=mid,notice="Kinoni qayta tanlang.")
                 self.pending.pop(uid,None)
-                notice="✅ Kino o‘chirildi." if self.catalog.delete(confirm_code) else "Kino o‘chirilmadi. Topilmadi yoki Instagramga yuklanmoqda."
+                notice=self.delete_with_archive(confirm_code)
                 return self.delete_panel(chat,uid,value[2],mid,notice)
             support_match=re.fullmatch(r"(tickets|ticket|answer):([0-9]{1,12})",data)
             if support_match:
@@ -709,7 +922,7 @@ class Bot:
             self.pending.pop(uid,None)
             return self.office(chat,uid,"Bekor qilindi.") if admin and uid in self.office_users else self.home(chat,uid,"Bekor qilindi.")
         mode,value=self.pending.get(uid,("",""))
-        if admin and not mode and self.new_draft(uid) and (msg.get("video") or msg.get("document") or txt in GENRES):
+        if admin and not mode and self.new_draft(uid) and (msg.get("video") or msg.get("document") or txt in GENRES or txt in LANGUAGES or txt in RELEASE_TYPES):
             self.office_users.add(uid);mode="new_flow"
         if admin and uid in self.office_users:
             if txt=="🎬 Kino qo‘shish":
@@ -748,6 +961,12 @@ class Bot:
                 return self.prompt(uid,chat,"channel",f"📢 Kanal: {sub}\n@kanal yoki -100... | https://t.me/+... yuboring.\nO‘chirish: off")
             if txt=="🗑 Kino o‘chirish":
                 return self.delete_panel(chat,uid)
+            if txt=="➕ Qism qo‘shish":
+                return self.series_panel(chat,uid)
+            if mode=="series_upload":
+                return self.upload_episode(chat,uid,value,msg)
+            if mode=="series_list":
+                return self.say(chat,"Serialni ro‘yxatdan tanlang.")
             prompts={
                 "📢 Ommaviy xabar":("broadcast","Xabar yozing."),
             }
