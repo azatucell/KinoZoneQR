@@ -212,6 +212,8 @@ class AutoTrailer:
         self.catalog=bot.catalog
         self.caption=caption
         self.wake=threading.Event()
+        self.queue_views={}
+        self.queue_lock=threading.Lock()
         with self.catalog.db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS trailer_jobs (
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
@@ -225,6 +227,7 @@ class AutoTrailer:
     def start(self):
         threading.Thread(target=self.loop,daemon=True,name="auto-trailer").start()
         threading.Thread(target=self.poll_loop,daemon=True,name="instagram-status").start()
+        threading.Thread(target=self.queue_view_loop,daemon=True,name="queue-view").start()
 
     def queue(self, code, media, chat, hint="",archive="",archive_message=0):
         with self.catalog.db() as db:
@@ -255,21 +258,68 @@ class AutoTrailer:
             db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE id=?",(int(time.time()),row["id"]))
         self.wake.set();return True
 
-    def list_jobs(self,chat):
+    def queue_content(self):
         with self.catalog.db() as db:
-            rows=db.execute("SELECT code,state,post_started FROM trailer_jobs ORDER BY updated DESC LIMIT 12").fetchall()
+            rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
+                j.detail,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code
+                ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
+                WHEN 'retry_wait' THEN 2 WHEN 'await_metadata' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END,
+                CASE WHEN j.state='queued' THEN j.updated ELSE -j.updated END LIMIT 10""").fetchall()
         labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","await_metadata":"Nom yoki janr kutilmoqda","posting":"Instagramda tekshirilmoqda","published":"Joylandi","failed":"Xato","unknown":"Natija noaniq","cancelled":"Bekor qilindi","duplicate":"Takroriy kino"}
-        msg="🛠 Treyler navbati"
+        msg="🛠 Treyler navbati\nHar 10 soniyada yangilanadi."
         buttons=[]
+        place=0
         for row in rows:
             code=row["code"];state=row["state"]
-            msg+=f"\n{code} — {labels.get(state,state)}"
+            title=row["title"] or ""
+            msg+=f"\n\n🎬 {code}"+(f" — {title[:80]}" if title and title!="Aniqlanmoqda" else "")+f"\n{labels.get(state,state)}"
+            if state=="queued":
+                place+=1
+                msg+=f" • Navbat: {place}"
+            if state=="retry_wait":
+                msg+=f" • {minutes(max(0,row['next_attempt']-time.time()))}"
+            if state in ("rendering","posting","retry_wait","await_metadata","failed") and row["progress_text"]:
+                lines=row["progress_text"].splitlines()
+                if lines and lines[0].startswith("🎬 Kino kodi:"):lines=lines[1:]
+                progress="\n".join(lines)[:300]
+                if progress:msg+="\n"+progress
+            elif state=="published":
+                msg+=" • 100%"
             if state=="await_metadata":buttons.append([{"text":f"✏️ {code} ma’lumot","url":f"https://t.me/kinozoneqrbot?start=film_{code}"}])
             if state in ("queued","rendering","retry_wait","await_metadata"):
                 buttons.append([{"text":f"⏹ {code} bekor qilish","url":f"https://t.me/kinozoneqrbot?start=cancel_{code}"}])
             if state in ("failed","cancelled","retry_wait") and not row["post_started"]:
                 buttons.append([{"text":f"🔄 {code} qayta urinish","url":f"https://t.me/kinozoneqrbot?start=retry_{code}"}])
-        return self.bot.say(chat,msg if rows else msg+"\nHozircha navbat bo‘sh.",**({"reply_markup":{"inline_keyboard":buttons}} if buttons else {}))
+        return (msg[:3900] if rows else msg+"\nHozircha navbat bo‘sh."),{"inline_keyboard":buttons}
+
+    def list_jobs(self,chat):
+        msg,markup=self.queue_content()
+        sent=self.bot.say(chat,msg,reply_markup=markup)
+        message_id=sent.get("message_id",0)
+        if message_id:
+            with self.queue_lock:self.queue_views[chat]=(message_id,msg,markup,time.monotonic())
+        return sent
+
+    def queue_view_loop(self):
+        while True:
+            time.sleep(10)
+            try:
+                with self.queue_lock:views=list(self.queue_views.items())
+                if not views:continue
+                msg,markup=self.queue_content()
+                for chat,(mid,previous,previous_markup,opened) in views:
+                    if time.monotonic()-opened>14400:
+                        with self.queue_lock:self.queue_views.pop(chat,None)
+                        continue
+                    if (msg,markup)==(previous,previous_markup):continue
+                    try:
+                        self.bot.api.call("editMessageText",chat_id=chat,message_id=mid,text=msg,reply_markup=markup)
+                        with self.queue_lock:
+                            current=self.queue_views.get(chat)
+                            if current and current[0]==mid:self.queue_views[chat]=(mid,msg,markup,opened)
+                    except Exception:
+                        LOG.warning("Queue view refresh unavailable")
+            except Exception as exc:LOG.warning("Queue view worker: %s",type(exc).__name__)
 
     def cleanup(self):
         now=time.time();cache=self.cache_dir()
