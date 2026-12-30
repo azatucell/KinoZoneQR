@@ -159,7 +159,7 @@ class Telegram:
     def __init__(self, token):
         self.url = "https://api.telegram.org/bot" + token + "/"
 
-    def download_clip(self,file_id,path):
+    def download_clip(self,file_id,path,progress=None):
         meta=self.call("getFile",file_id=file_id)
         if meta.get("file_size",0)>TRAILER_LIMIT or not meta.get("file_path"):
             raise ValueError("Treyler uchun 20 MB gacha video yuboring.")
@@ -173,6 +173,7 @@ class Telegram:
                 if size>TRAILER_LIMIT:
                     raise ValueError("Treyler manbasi 20 MB dan katta.")
                 dest.write(chunk)
+                if progress:progress(size,meta.get("file_size",0))
         if not size: raise ValueError("Video bo‘sh.")
 
     def upload_video(self,chat,path,caption):
@@ -624,7 +625,7 @@ class Bot:
                 archive=self.catalog.setting("archive_channel")
                 archive_message=0
                 notice=""
-                if archive:
+                if archive and self.auto_trailer is None:
                     try:
                         copy=self.api.call("copyMessage",chat_id=archive,from_chat_id=chat,message_id=msg["message_id"],
                                       caption=f"🎬 KINO ARXIVI\n{title}\n🔑 Kod: {code}")
@@ -636,7 +637,7 @@ class Bot:
                 if self.auto_trailer is not None:
                     try:
                         self.auto_trailer.queue(code,media,chat,hint,archive,archive_message)
-                        notice+="\n🔎 Kino nomi va janri aniqlanadi, so‘ng treyler avtomatik tayyorlanadi."
+                        notice+="\n🔎 Kino nomi va janri aniqlanib, keyin arxivga saqlanadi. Bosqichlar shu chatda ko‘rsatiladi."
                     except Exception:
                         notice+="\n⚠️ Treyler navbatga qo‘shilmadi."
                 return self.office(chat,uid,"✅ Kino saqlandi."+notice+(f"\n🔑 Kino kodi: {code}" if self.auto_trailer is not None else "\n\n"+post_text(self.catalog.get(code))))
