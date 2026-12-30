@@ -167,15 +167,27 @@ def minutes(seconds):
     return f"{math.ceil(seconds/60)} daqiqa"
 
 
+STAGES=("Kino yuklash","Nom va janrni aniqlash","Treyler tayyorlash","Instagram muqovasi","Arxivga saqlash","Instagramga joylash")
+STAGE_ICONS=("📥","🔎","🎞","🖼","📁","📲")
+
+
 class Progress:
     def __init__(self,worker,job):
         self.worker=worker;self.job=job;self.message_id=job["progress_message"] or 0
         self.stage="";self.start=time.monotonic();self.last=0;self.base=0;self.last_text=job["progress_text"] or ""
+    def step(self,index,done=False):
+        with self.worker.catalog.db() as db:
+            if done:
+                db.execute("UPDATE trailer_jobs SET stage_index=?,stage_mask=stage_mask|? WHERE id=?",(index,1<<index,self.job["id"]))
+            else:
+                db.execute("UPDATE trailer_jobs SET stage_index=? WHERE id=?",(index,self.job["id"]))
     def set(self,stage,current=0,total=0,force=False,estimated=None):
         now=time.monotonic()
         changed=stage!=self.stage
         if changed:
             self.stage=stage;self.start=now;self.base=current;self.last=0
+            for index,icon in enumerate(STAGE_ICONS):
+                if stage.startswith(icon):self.step(index);break
         elapsed=now-self.start
         if not (force or changed or (total and current>=total)) and now-self.last<10:return
         pct=min(100,int(current*100/total)) if total else None
@@ -190,6 +202,8 @@ class Progress:
         self.last=now
     def send(self,text,markup=None):
         if text==self.last_text:return
+        with self.worker.catalog.db() as db:
+            db.execute("UPDATE trailer_jobs SET progress_text=? WHERE id=?",(text,self.job["id"]))
         try:
             if self.message_id:
                 self.worker.bot.api.call("editMessageText",chat_id=self.job["chat"],message_id=self.message_id,text=text,**({"reply_markup":markup} if markup else {}))
@@ -200,8 +214,6 @@ class Progress:
                     with self.worker.catalog.db() as db:
                         db.execute("UPDATE trailer_jobs SET progress_message=? WHERE id=?",(self.message_id,self.job["id"]))
             self.last_text=text
-            with self.worker.catalog.db() as db:
-                db.execute("UPDATE trailer_jobs SET progress_text=? WHERE id=?",(text,self.job["id"]))
         except Exception:LOG.warning("Progress notification unavailable")
     def finish(self,text,markup=None):self.send(text,markup)
 
@@ -219,8 +231,11 @@ class AutoTrailer:
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
             columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
-            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''")):
+            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
+            db.execute("UPDATE trailer_jobs SET stage_index=1,stage_mask=stage_mask|1 WHERE state='await_metadata'")
+            db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=stage_mask|31 WHERE state IN ('posting','unknown')")
+            db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=63 WHERE state='published'")
             db.execute("UPDATE trailer_jobs SET post_started=1 WHERE state IN ('posting','published','unknown') OR (state='failed' AND detail IN ('completed','failed','retryable','instagram_failed','pending_approval','draft'))")
             db.execute("UPDATE trailer_jobs SET state='queued' WHERE state='rendering'")
 
@@ -261,7 +276,7 @@ class AutoTrailer:
     def queue_content(self):
         with self.catalog.db() as db:
             rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
-                j.detail,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code
+                j.detail,j.stage_index,j.stage_mask,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code
                 ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
                 WHEN 'retry_wait' THEN 2 WHEN 'failed' THEN 3 WHEN 'await_metadata' THEN 4 WHEN 'unknown' THEN 5 WHEN 'queued' THEN 6 ELSE 7 END,
                 CASE WHEN j.state='queued' THEN j.updated ELSE -j.updated END LIMIT 10""").fetchall()
@@ -284,13 +299,24 @@ class AutoTrailer:
                 msg+=f" • Navbat: {place}"
             if state=="retry_wait":
                 msg+=f" • {minutes(max(0,row['next_attempt']-time.time()))}"
-            if state in ("rendering","posting","retry_wait","await_metadata","failed") and row["progress_text"]:
-                lines=row["progress_text"].splitlines()
-                if lines and lines[0].startswith("🎬 Kino kodi:"):lines=lines[1:]
-                progress="\n".join(lines)[:300]
-                if progress:msg+="\n"+progress
-            elif state=="published":
-                msg+=" • 100%"
+            index=row["stage_index"]
+            mask=row["stage_mask"]
+            if state=="await_metadata":index=1;mask|=1
+            elif state in ("posting","unknown"):index=5;mask|=31
+            elif state=="published":index=5;mask=63
+            elif index<0 and state!="queued":index=0
+            if state not in ("duplicate","cancelled") or index>=0:
+                for i,step in enumerate(STAGES):
+                    done=bool(mask & (1<<i))
+                    if i==index and state!="published" and not done:
+                        symbol={"await_metadata":"⚠️","failed":"❌","unknown":"❔","cancelled":"⏹","retry_wait":"⏳","queued":"⏳"}.get(state,"🔄")
+                    else:symbol="✅" if done else "⬜"
+                    msg+=f"\n{symbol} {step}"+(" — 100%" if done else "")
+                    if i==index and state in ("rendering","posting","retry_wait","await_metadata","failed","unknown") and row["progress_text"]:
+                        lines=row["progress_text"].splitlines()
+                        if lines and lines[0].startswith("🎬 Kino kodi:"):lines=lines[1:]
+                        details="\n".join(lines)[:250]
+                        if details:msg+="\n    "+details.replace("\n","\n    ")
             if state=="await_metadata":buttons.append([{"text":f"✏️ {code} ma’lumot","url":f"https://t.me/kinozoneqrbot?start=film_{code}"}])
             if state in ("queued","rendering","retry_wait","await_metadata","failed"):
                 buttons.append([{"text":f"⏹ {code} bekor qilish","url":f"https://t.me/kinozoneqrbot?start=cancel_{code}"}])
@@ -422,6 +448,7 @@ class AutoTrailer:
             url=ig.get("post_url") or ig.get("url") or ""
             if not url.startswith(("https://www.instagram.com/","https://instagram.com/")): url=""
             if not self.finalize_post(job,"published",url):return True
+            with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=63 WHERE id=?",(job["id"],))
             Progress(self,job).finish(f"✅ Instagram Reels joylandi! 100%\n🎬 Kino kodi: {job['code']}\n"+(url or "https://instagram.com/kinozoneqr"))
             self.notify(job,f"✅ Instagram Reels joylandi!\n🎬 Kino kodi: {job['code']}\n"+(url or "https://instagram.com/kinozoneqr"))
             return True
@@ -472,6 +499,7 @@ class AutoTrailer:
                     if not self.active(job):raise InterruptedError("Cancelled")
                     if item["metadata_state"]!="pending" and ready.is_file() and ready_cover.is_file():
                         status.set("🎞 Tayyor treyler tiklandi",1,1,True)
+                        for index in range(4):status.step(index,True)
                         output=ready;cover=ready_cover
                     else:
                         ready.unlink(missing_ok=True);ready_cover.unlink(missing_ok=True)
@@ -486,6 +514,7 @@ class AutoTrailer:
                             self.bot.api.download_clip(job["file_id"],str(source),download_progress)
                         else:
                             asyncio.run(asyncio.wait_for(download_large(job["file_id"],source,size,download_progress),timeout=14400))
+                        status.step(0,True)
                         status.set("🔎 Kino nomi va janri aniqlanmoqda",0,1,True,180)
                         if item["metadata_state"]=="pending":
                             found=identify(source,probe(source),job["filename"],job["hint"],tmp,self.catalog.path,progress=lambda n,t:status.set("🔎 Kino titrlari o‘qilmoqda",n,t))
@@ -507,17 +536,21 @@ class AutoTrailer:
                                 source.unlink(missing_ok=True);return
                         if not item:
                             self.mark(job,"cancelled");source.unlink(missing_ok=True);return
+                        status.step(1,True)
                         status.set("🔎 Kino nomi va janri aniqlandi",1,1,True)
                         render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t))
+                        status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
                         make_cover(source,cover,item,tmp)
+                        status.step(3,True)
                         status.set("🖼 Muqova tayyor",1,1,True)
                         os.replace(output,ready);os.replace(cover,ready_cover)
                         output=ready;cover=ready_cover
                     if not self.active(job):raise InterruptedError("Cancelled")
+                    status.set("📁 Kino va treyler arxivga saqlanmoqda",0,1,True,30)
                     self.archive_metadata(job,item)
-                    status.set("📁 Treyler arxivga saqlanmoqda",0,1,True,30)
                     self.archive_trailer(job,item,output)
+                    status.step(4,True)
                     status.set("📁 Treyler tayyor",1,1,True)
                     source.unlink(missing_ok=True)
                 except Exception as exc:
