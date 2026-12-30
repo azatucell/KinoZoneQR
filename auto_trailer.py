@@ -21,6 +21,8 @@ from smart_edit import analyze_trailer, SmartEditError
 
 LOG=logging.getLogger("kinozoneqr.auto_trailer")
 BASE="https://api.upload-post.com"
+STYLE_NAMES=("Klassik","Mos rang","Ixcham animatsiya","Oltin aksent","Sovuq aksent")
+STYLE_COUNT=len(STYLE_NAMES)
 FOOTER_PNG_B64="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"
 
 
@@ -76,7 +78,7 @@ def frame_layout(info,variant=0,cover=False):
     try:
         if round(float(rotation)/90)%2:w,h=h,w
     except (ValueError,TypeError):pass
-    variant=int(variant)%3
+    variant=int(variant)%STYLE_COUNT
     top_zone,max_h=(365,1120) if cover else (0,1920)
     scale=min(1080/w,max_h/h)
     width=max(2,min(1080,round(w*scale/2)*2))
@@ -87,13 +89,16 @@ def frame_layout(info,variant=0,cover=False):
     # possible; otherwise use unobtrusive outlined labels on the video itself.
     code_y=max(160,min(550,top-78))
     bottom=top+height
-    handle_y=bottom+22 if bottom+22<=1600 else (1420,1450,1480)[variant]
+    handle_y=bottom+22 if bottom+22<=1600 else (1420,1450,1480,1410,1460)[variant]
     return width,height,top,code_y,handle_y
 
 
 def choose_palette(source,duration,variant):
     """Select a muted shade from the supplied frame, never obscure the picture."""
-    if variant%3==0:return "0x000000","white"
+    variant=variant%STYLE_COUNT
+    if variant==0:return "0x000000","white"
+    if variant==3:return "0x161311","0xF9E6B6"
+    if variant==4:return "0x101820","0xDAEEFF"
     try:
         raw=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-threads","1","-ss",str(max(0,min(duration-.05,duration*.18))),"-i",str(source),
             "-frames:v","1","-vf","scale=1:1,format=rgb24","-f","rawvideo","pipe:1"],timeout=8)
@@ -106,9 +111,19 @@ def choose_palette(source,duration,variant):
     except (ValueError,OSError,subprocess.SubprocessError):return "0x101318","white"
 
 
+FOOTER_HOOKS={
+    "Komediya":("Kayfiyatni ko‘taring!","Kulishga tayyormisiz?","Kulgili lahzalar!","Birga kulamiz!","Maroqli tomosha!"),
+    "Drama":("Davomini ko‘ring!","Hikoya davom etadi!","Qiziq voqea!","Keyin nima bo‘ladi?","Davomi Telegramda!"),
+    "Dahshat":("Sirni oching!","Oxirigacha ko‘ring!","Dahshat boshlanadi!","Jasoratni sinang!","Sirli hikoya!"),
+    "Jangari":("Harakat boshlandi!","Davomini ko‘ring!","Hayajonni his eting!","Kurash davom etadi!","O‘tkazib yubormang!"),
+}
 def write_brand_text(tmp,code,item=None,variant=0):
-    label=(f"Kino kodi: {code}",f"Kino kodi: {code}",f"KINO KODI: {code}")[variant%3]
+    variant%=STYLE_COUNT
+    label=(f"Kino kodi: {code}",f"Kino kodi: {code}",f"KINO KODI: {code}",f"Kino kodi • {code}",f"Kino kodi: {code}")[variant]
+    genre=(item["genre"] or "").split(",")[0].strip() if item is not None and "genre" in item.keys() else ""
+    hook=FOOTER_HOOKS.get(genre,("Davomini ko‘ring!","Yangi hikoya!","Maroqli tomosha!","To‘liq kino Telegramda!","O‘tkazib yubormang!"))[variant]
     (Path(tmp)/"brand_code.txt").write_text(label,encoding="utf-8")
+    (Path(tmp)/"brand_hook.txt").write_text("KinoZoneQrbot — "+hook,encoding="utf-8")
     (Path(tmp)/"brand_footer.png").write_bytes(base64.b64decode(FOOTER_PNG_B64))
 
 
@@ -127,16 +142,18 @@ def brand_label(filename,size,y,spacing=0,color="white",animate=False):
 
 
 def footer_graph(canvas,handle_y,variant,cover=False):
-    # Footer art is transparent and the actual logo is small (about 30px).
-    footer_w=(340,310,360)[variant%3]
-    return (f"[0:v]{canvas}[canvas];[1:v]scale={footer_w}:-2:flags=lanczos[logo];"
-            f"[canvas][logo]overlay=x=(W-w)/2:y={handle_y}:eof_action=repeat[v]")
+    # The small icon replaces @; text and genre-specific hook share one line.
+    size=(30,28,29,30,28)[variant%STYLE_COUNT]
+    label=(f"drawtext={font_option()}textfile=brand_hook.txt:expansion=none:fontcolor=white:"
+           f"fontsize={size}:x=174:y={handle_y+8}:borderw=2:bordercolor=black@0.82")
+    return (f"[0:v]{canvas},{label}[canvas];[1:v]crop=52:60:0:0,scale=44:50:flags=lanczos[logo];"
+            f"[canvas][logo]overlay=x=122:y={handle_y-4}:eof_action=repeat[v]")
 
 
 def branded_filter(info,variant=0,palette=("black","white"),animate=False):
     _,_,_,code_y,handle_y=frame_layout(info,variant)
     bg,accent=palette
-    size=(58,54,50)[variant%3]
+    size=(58,54,50,56,52)[variant%STYLE_COUNT]
     canvas=",".join([picture_filter(info,variant,bg),"fps=30",
                      brand_label("brand_code.txt",size,code_y,color=accent,animate=animate)])
     return footer_graph(canvas,handle_y,variant)
@@ -179,7 +196,7 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
 
 
 def brand_supplied(source,output,code,tmp,progress=None,item=None,variant=0,palette=None):
-    encode_brand(source,output,code,tmp,progress,item,variant=variant,palette=palette,animate=variant%3==2)
+    encode_brand(source,output,code,tmp,progress,item,variant=variant,palette=palette,animate=variant%STYLE_COUNT==2)
 
 
 def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,render_progress=None,variant=0):
@@ -198,7 +215,7 @@ def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,rende
         part=tmp/f"smart_part{i}.mp4"
         def local_progress(n,t,base=completed):
             if render_progress:render_progress(min(total,base+n),total)
-        encode_brand(source,part,code,tmp,local_progress,item,a,length,variant,palette,animate=(i==0 and variant%3==2))
+        encode_brand(source,part,code,tmp,local_progress,item,a,length,variant,palette,animate=(i==0 and variant%STYLE_COUNT==2))
         segments.append(part);completed+=length
     manifest=tmp/"smart_segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
@@ -219,7 +236,7 @@ def render(source,output,code,tmp,progress=None,item=None,variant=0):
     for i,start in enumerate(starts):
         if progress:progress(i,count)
         out=Path(tmp)/f"part{i}.mp4"
-        encode_brand(source,out,code,tmp,None,item,start,length,variant,palette,animate=(i==0 and variant%3==2))
+        encode_brand(source,out,code,tmp,None,item,start,length,variant,palette,animate=(i==0 and variant%STYLE_COUNT==2))
         segments.append(out)
         if progress:progress(i+1,count)
     manifest=Path(tmp)/"segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
@@ -534,7 +551,9 @@ class AutoTrailer:
         return {"inline_keyboard":[[
             {"text":"📲 Instagramga joylash","callback_data":"approve:"+job["id"]},
             {"text":"🔄 Qayta ishlash","callback_data":"rework:"+job["id"]},
-            {"text":"❌ Bekor qilish","callback_data":"reject:"+job["id"]}]]}
+            {"text":"❌ Bekor qilish","callback_data":"reject:"+job["id"]}],
+            [{"text":"🎨 Uslub tanlash","callback_data":"studio:"+job["id"]},
+             {"text":"🖼 Muqova tanlash","callback_data":"covers:"+job["id"]}]]}
 
     def refresh_preview_buttons(self):
         with self.catalog.db() as db:
@@ -544,8 +563,8 @@ class AutoTrailer:
             try:self.bot.api.call("editMessageReplyMarkup",chat_id=row["chat"],message_id=row["preview_message"],reply_markup=self.preview_markup(row))
             except Exception:LOG.warning("Preview button refresh unavailable")
 
-    def rework(self,job_id,chat):
-        if chat not in self.bot.admins:return False
+    def rework(self,job_id,chat,variant=None):
+        if chat not in self.bot.admins or (variant is not None and not 0<=variant<STYLE_COUNT):return False
         with self.catalog.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT * FROM trailer_jobs WHERE id=? AND chat=? AND state='await_approval' AND post_started=0",(job_id,chat)).fetchone()
@@ -554,9 +573,49 @@ class AutoTrailer:
             db.execute("""INSERT INTO trailer_jobs(id,code,file_id,file_size,chat,state,updated,filename,hint,archive_chat,archive_message,trailer_file_id,movie_file_size,stage_mask,style_variant)
                         VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)""",
                        (str(uuid.uuid4()),row["code"],row["file_id"],row["file_size"],chat,int(time.time()),row["filename"],row["hint"],row["archive_chat"],row["archive_message"],
-                        row["trailer_file_id"],row["movie_file_size"],2 if row["trailer_file_id"] else 0,(int(row["style_variant"])+1)%3))
+                        row["trailer_file_id"],row["movie_file_size"],2 if row["trailer_file_id"] else 0,(int(row["style_variant"])+1)%STYLE_COUNT if variant is None else variant))
         Progress(self,row).finish(f"🔄 Kino {row['code']}: qayta ishlanmoqda.")
         self.wake.set()
+        return True
+
+    def waiting_job(self,job_id,chat):
+        if chat not in self.bot.admins:return None
+        with self.catalog.db() as db:
+            return db.execute("SELECT * FROM trailer_jobs WHERE id=? AND chat=? AND state='await_approval' AND post_started=0",(job_id,chat)).fetchone()
+
+    def studio(self,job_id,chat):
+        job=self.waiting_job(job_id,chat)
+        if not job:return False
+        choices=[{"text":name+(" ✓" if i==job["style_variant"] else ""),"callback_data":f"style:{job_id}:{i}"} for i,name in enumerate(STYLE_NAMES)]
+        buttons=[choices[i:i+3] for i in range(0,len(choices),3)]
+        self.bot.say(chat,"🎨 Uslubni tanlang.",reply_markup={"inline_keyboard":buttons})
+        return True
+
+    def cover_choices(self,job_id,chat):
+        job=self.waiting_job(job_id,chat)
+        if not job:return False
+        source=self.cache_dir()/(job_id+".trailer.mp4")
+        if not source.is_file():return False
+        try:
+            duration=float(probe(source)["format"]["duration"])
+            for n,fraction in enumerate((0.16,0.48,0.78),1):
+                target=self.cache_dir()/(job_id+f".cover-choice-{n}.jpg")
+                subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-threads","1","-ss",str(max(0,min(duration-.05,duration*fraction))),"-i",str(source),"-frames:v","1","-q:v","2","-threads","1",str(target)],check=True,timeout=20,capture_output=True)
+                self.bot.api.upload_photo(chat,target,f"🖼 Muqova {n}/3",{"inline_keyboard":[[{"text":"✅ Tanlash","callback_data":f"cover_pick:{job_id}:{n}"}]]})
+            return True
+        except Exception as exc:
+            self.bot.report_error("Muqova",exc,job["code"])
+            return False
+
+    def pick_cover(self,job_id,chat,number):
+        job=self.waiting_job(job_id,chat)
+        if not job or number not in (1,2,3):return False
+        candidate=self.cache_dir()/(job_id+f".cover-choice-{number}.jpg")
+        if not candidate.is_file():return False
+        target=self.cache_dir()/(job_id+".cover.jpg")
+        temporary=target.with_suffix(".tmp")
+        shutil.copyfile(candidate,temporary);os.replace(temporary,target)
+        self.bot.say(chat,f"✅ {number}-muqova tanlandi. Instagramga joylashni tasdiqlang.",reply_markup=self.preview_markup(job))
         return True
 
     def clear_previous_trailers(self,job):
@@ -683,7 +742,7 @@ class AutoTrailer:
             # Keep interrupted downloads for a day, but stop them from filling the disk indefinitely.
             remove=row["state"] in ("published","cancelled","unknown","duplicate","superseded") or (row["state"] in ("failed","await_metadata") and (now-row["updated"]>86400 or shutil.disk_usage(cache).free<350*CHUNK))
             if remove:
-                for suffix in (".mp4",".trailer.mp4",".cover.jpg"):
+                for suffix in (".mp4",".trailer.mp4",".cover.jpg",".cover-choice-1.jpg",".cover-choice-2.jpg",".cover-choice-3.jpg"):
                     (cache/(row["id"]+suffix)).unlink(missing_ok=True)
 
     def free_space(self,needed,keep):
@@ -705,6 +764,7 @@ class AutoTrailer:
             state="retry_wait" if attempt<=3 else "failed"
             db.execute("UPDATE trailer_jobs SET state=?,attempts=?,next_attempt=?,updated=?,detail=? WHERE id=?",
                        (state,attempt,int(time.time())+delay,int(time.time()),type(exc).__name__,job["id"]))
+        self.bot.report_error("Treyler",exc,job["code"])
         if state=="retry_wait":
             status.finish(f"🔄 Kino {job['code']}: {delay} soniyadan keyin qayta urinish ({attempt}/3).")
         else:
@@ -723,6 +783,12 @@ class AutoTrailer:
         archive=job["archive_chat"] or self.catalog.setting("archive_channel")
         if not archive:raise OSError("Archive not configured")
         caption="🎬 KINO ARXIVI\n"+self.caption(item)
+        # Movies edited before a new render can already have a tracked archive post.
+        if not job["archive_message"] and "archive_message" in item.keys() and item["archive_message"]:
+            with self.catalog.db() as db:
+                db.execute("UPDATE trailer_jobs SET archive_chat=?,archive_message=? WHERE id=?",(item["archive_chat"],item["archive_message"],job["id"]))
+                job=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
+            archive=job["archive_chat"] or archive
         if "release_type" in item.keys() and item["release_type"]=="series":caption+=f"\n🎞 Qism: 1/{item['episode_total']}"
         try:
             if job["archive_message"]:
@@ -932,6 +998,7 @@ class AutoTrailer:
         status=Progress(self,job)
         if not item or not output.is_file() or not cover.is_file():
             self.mark(job,"failed","preview_artifact_missing")
+            self.bot.report_error("Instagram",FileNotFoundError(),job["code"])
             status.finish(f"⚠️ Kino {job['code']}: tayyor fayl topilmadi. Savatdan qayta urining.")
             return
         with self.catalog.db() as db:
@@ -944,12 +1011,14 @@ class AutoTrailer:
                 fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
             self.result(fresh,data)
         except urllib.error.HTTPError as exc:
+            self.bot.report_error("Instagram",exc,job["code"])
             if exc.code in (400,401,403,413,422,429):
                 if self.finalize_post(job,"failed",str(exc.code)):
                     with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET post_started=0,approved_at=0 WHERE id=?",(job["id"],))
                 status.finish(f"⚠️ Kino {job['code']}: Instagramga joylanmadi ({exc.code}).")
             else:LOG.warning("Upload response uncertain; checking status")
-        except Exception:LOG.warning("Upload response uncertain; checking status")
+        except Exception as exc:
+            self.bot.report_error("Instagram",exc,job["code"]);LOG.warning("Upload response uncertain; checking status")
 
     def poll_loop(self):
         while True:
@@ -969,7 +1038,9 @@ class AutoTrailer:
                 if job:
                     if job["state"]=="approved":self.publish_approved(job)
                     else:self.process(job)
-            except Exception as exc:LOG.warning("Trailer worker: %s",type(exc).__name__)
+            except Exception as exc:
+                LOG.warning("Trailer worker: %s",type(exc).__name__)
+                self.bot.report_error("Treyler",exc)
             self.wake.wait(10);self.wake.clear()
 
 
