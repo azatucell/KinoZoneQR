@@ -5,7 +5,7 @@ Python 3.11+ va SQLite. Startup: `python main.py`.
 Hostingda `BOT_TOKEN` va `ADMIN_IDS` (Telegram raqamli IDlar) kerak. Tokenni kodga yozmang. SQLite diskini saqlang.
 
 ## Menyular
-- Yagona komanda: /start. Adminlar uchun boshqaruv tugmalari avtomatik ochiladi. Boshqa foydalanuvchilar: Kino kodi, Instagram, Yordam.
+- Yagona komanda: /start. Bosh menyuda hamma uchun 1. Kino kodi orqali izlash, 2. Instagram, 3. Yordam. Faqat adminlarga pastida Admin ofis tugmasi ko‘rinadi; barcha boshqaruv funksiyalari uning ichida.
 - Admin: kino/video/havola qo‘shish, kino arxivi, kino o‘chirish (tasdiq), statistika, majburiy kanal, ommaviy xabar (tasdiq), post yuklash va murojaatga javob.
 - Majburiy kanal: @kanal, https://t.me/kanal yoki -100... | https://t.me/+... ; off — o‘chirish. Bot kanalda administrator bo‘lishi kerak.
 - Arxiv: -1005973142233. Film, Instagram post loyihasi va yordam xabarlariga alohida belgilar qo‘yiladi.
