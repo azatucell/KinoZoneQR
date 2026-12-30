@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from movie_metadata import identify
 
 LOG=logging.getLogger("kinozoneqr.auto_trailer")
 BASE="https://api.upload-post.com"
@@ -103,16 +104,34 @@ class AutoTrailer:
             db.execute("""CREATE TABLE IF NOT EXISTS trailer_jobs (
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
+            columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
+            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0")):
+                if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
             db.execute("UPDATE trailer_jobs SET state='queued' WHERE state='rendering'")
 
     def start(self):
         threading.Thread(target=self.loop,daemon=True,name="auto-trailer").start()
 
-    def queue(self, code, media, chat):
+    def queue(self, code, media, chat, hint="",archive="",archive_message=0):
         with self.catalog.db() as db:
-            db.execute("INSERT INTO trailer_jobs VALUES(?,?,?,?,?,'queued',?, '')",
-                       (str(uuid.uuid4()),code,media["file_id"],int(media.get("file_size") or 0),chat,int(time.time())))
+            db.execute("INSERT INTO trailer_jobs(id,code,file_id,file_size,chat,state,updated,filename,hint,archive_chat,archive_message) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)",
+                       (str(uuid.uuid4()),code,media["file_id"],int(media.get("file_size") or 0),chat,int(time.time()),media.get("file_name",""),hint,archive,archive_message))
         self.wake.set()
+
+    def correct(self,code,title,year,genre):
+        with self.catalog.db() as db:
+            job=db.execute("SELECT id FROM trailer_jobs WHERE code=? AND state='await_metadata'",(code,)).fetchone()
+            if not job: return False
+            db.execute("UPDATE movies SET title=?,year=?,genre=?,metadata_state='manual',metadata_source='' WHERE code=?",(title,year,genre,code))
+            db.execute("UPDATE trailer_jobs SET state='queued',updated=? WHERE id=?",(int(time.time()),job["id"]))
+        self.wake.set()
+        return True
+
+    def archive_metadata(self,job,item):
+        if job["archive_chat"] and job["archive_message"]:
+            try: self.bot.api.call("editMessageCaption",chat_id=job["archive_chat"],message_id=job["archive_message"],
+                                  caption="🎬 KINO ARXIVI\n"+self.caption(item))
+            except Exception: LOG.warning("Archive metadata update failed")
 
     def mark(self,job,state,detail=""):
         with self.catalog.db() as db:
@@ -167,6 +186,26 @@ class AutoTrailer:
                         self.bot.api.download_clip(job["file_id"],str(source))
                     else:
                         asyncio.run(asyncio.wait_for(download_large(job["file_id"],source,size),timeout=3600))
+                    if item["metadata_state"]=="pending":
+                        found=identify(source,probe(source),job["filename"],job["hint"],tmp,self.catalog.path)
+                        if not found or not found["genre"]:
+                            if found:
+                                self.catalog.update_metadata(job["code"],found["title"],found["year"],"","pending",found["source"])
+                            self.mark(job,"await_metadata")
+                            known=(f"\nTopilgan nom: {found['title']} ({found['year']})" if found else "")
+                            try:
+                                self.bot.say(job["chat"],f"⚠️ Kino {job['code']}: nomi yoki janri ishonchli aniqlanmadi."+known+"\nInstagramga hali joylanmadi.",
+                                    reply_markup={"inline_keyboard":[[{"text":"✏️ Kino ma’lumotini kiritish","url":f"https://t.me/kinozoneqrbot?start=film_{job['code']}"}]]})
+                            except Exception: LOG.warning("Metadata correction notification failed")
+                            return
+                        self.catalog.update_metadata(job["code"],found["title"],found["year"],found["genre"],"verified",found["source"])
+                        item=self.catalog.get(job["code"])
+                        self.notify(job,"✅ Kino aniqlandi!\n"+self.caption(item))
+                    else:
+                        item=self.catalog.get(job["code"])
+                    if not item:
+                        self.mark(job,"cancelled"); return
+                    self.archive_metadata(job,item)
                     render(source,output,job["code"],tmp)
                 except Exception as exc:
                     self.mark(job,"failed",type(exc).__name__)
