@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 from movie_metadata import identify
+from smart_edit import analyze_trailer, SmartEditError
 
 LOG=logging.getLogger("kinozoneqr.auto_trailer")
 BASE="https://api.upload-post.com"
@@ -111,6 +112,31 @@ def brand_supplied(source,output,code,tmp,progress=None,item=None):
     encode_brand(source,output,code,tmp,progress,item)
 
 
+def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,render_progress=None):
+    source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
+    duration=float(probe(source)["format"]["duration"])
+    if not .5<=duration<=300:raise SmartEditError("Treyler 5 daqiqagacha bo‘lishi kerak.")
+    plan=analyze_trailer(source,duration,tmp,db_path,analysis_progress)
+    spans=plan["segments"];total=plan["output_seconds"]
+    if len(spans)==1 and spans[0][0]<.1 and abs(spans[0][1]-duration)<.1:
+        brand_supplied(source,output,code,tmp,render_progress,item)
+        return plan
+    completed=0.;segments=[]
+    for i,(a,b) in enumerate(spans):
+        length=b-a
+        part=tmp/f"smart_part{i}.mp4"
+        def local_progress(n,t,base=completed):
+            if render_progress:render_progress(min(total,base+n),total)
+        encode_brand(source,part,code,tmp,local_progress,item,a,length)
+        segments.append(part);completed+=length
+    manifest=tmp/"smart_segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
+                    "-c","copy","-movflags","+faststart",str(output)],check=True,timeout=60,capture_output=True)
+    if not output.exists() or output.stat().st_size<1000:raise SmartEditError("Montajlangan video yaroqsiz.")
+    if render_progress:render_progress(total,total)
+    return plan
+
+
 def render(source,output,code,tmp,progress=None,item=None):
     info=probe(source);duration=float(info["format"]["duration"])
     if duration<4:raise ValueError("Video yaroqsiz")
@@ -129,10 +155,11 @@ def render(source,output,code,tmp,progress=None,item=None):
                     "-c","copy","-movflags","+faststart",str(output)],check=True,timeout=60,capture_output=True)
 
 
-def best_cover_time(source,duration):
+def best_cover_time(source,duration,cover_times=None):
     best=(float("-inf"),max(0,duration*0.2))
-    for ratio in (0.15,0.3,0.5,0.68):
-        t=max(0,min(duration-0.1,duration*ratio))
+    candidates=cover_times or [duration*x for x in (0.15,0.3,0.5,0.68)]
+    for value in candidates[:6]:
+        t=max(0,min(duration-0.1,value))
         try:
             data=subprocess.check_output(["ffmpeg","-nostdin","-loglevel","error","-threads","1","-ss",str(t),"-i",str(source),
                         "-frames:v","1","-vf","scale=80:45,format=gray","-f","rawvideo","pipe:1"],timeout=12)
@@ -144,7 +171,7 @@ def best_cover_time(source,duration):
     return best[1]
 
 
-def make_cover(source,output,item,tmp):
+def make_cover(source,output,item,tmp,cover_times=None):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     duration=float(probe(source)["format"]["duration"])
     write_brand_text(tmp,item["code"],item)
@@ -156,7 +183,7 @@ def make_cover(source,output,item,tmp):
            f"drawtext={font}textfile=cover_title.txt:expansion=none:fontcolor=white:fontsize=59:line_spacing=8:x=(w-tw)/2:y=270,"
            f"drawtext={font}textfile=brand_code.txt:expansion=none:fontcolor=white:fontsize=64:x=(w-tw)/2:y=1268,"
            f"drawtext={font}textfile=brand_handle.txt:expansion=none:fontcolor=white:fontsize=45:x=(w-tw)/2:y=1355")
-    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(best_cover_time(source,duration)),"-i",str(source),
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(best_cover_time(source,duration,cover_times)),"-i",str(source),
                     "-filter_threads","1","-vf",graph,"-map","0:v:0","-frames:v","1","-threads","1","-q:v","2",str(output)],
                     cwd=tmp,check=True,capture_output=True,timeout=90)
 
@@ -423,7 +450,7 @@ class AutoTrailer:
             elif state=="published":index=5;mask=63
             elif index<0 and state!="queued":index=0
             if state not in ("duplicate","cancelled") or index>=0:
-                for i,step in enumerate(("Treyler yuklash","Nom va janr kiritildi","Kod va watermark qo‘yish","Instagram muqovasi","Arxivga saqlash","Instagramga joylash") if row["trailer_file_id"] else STAGES):
+                for i,step in enumerate(("Treyler yuklash","Nom va janr kiritildi","Aqlli montaj va watermark","Instagram muqovasi","Arxivga saqlash","Instagramga joylash") if row["trailer_file_id"] else STAGES):
                     done=bool(mask & (1<<i))
                     if i==index and state!="published" and not done:
                         symbol={"await_metadata":"⚠️","failed":"❌","unknown":"❔","cancelled":"⏹","retry_wait":"⏳","queued":"⏳"}.get(state,"🔄")
@@ -660,13 +687,25 @@ class AutoTrailer:
                             self.mark(job,"cancelled");source.unlink(missing_ok=True);return
                         status.step(1,True)
                         status.set("🔎 Nom va janr kiritildi" if supplied else "🔎 Kino nomi va janri aniqlandi",1,1,True)
+                        plan=None
                         if supplied:
-                            status.set("🎞 Kod va watermark qo‘yilmoqda",0,1,True)
-                            brand_supplied(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Kod va watermark qo‘yilmoqda",n,t),item)
+                            status.set("🎞 Treyler tahlil qilinmoqda",0,1,True)
+                            def analysis_progress(label,n,t):
+                                if not self.active(job):raise InterruptedError("Cancelled")
+                                status.set("🎞 "+label,n,t)
+                            def render_progress(n,t):
+                                if not self.active(job):raise InterruptedError("Cancelled")
+                                status.set("🎞 Aqlli montaj va watermark",n,t)
+                            plan=smart_brand(source,output,job["code"],tmp,item,self.catalog.path,analysis_progress,render_progress)
+                            result=f"🎞 Kino {job['code']}: montaj tayyor — {plan['source_seconds']:.0f} soniyadan {plan['output_seconds']:.0f} soniya."
+                            if plan["ad_segments"]:result+=f"\nReklama belgisi aniqlangan {plan['ad_segments']} ta bo‘lak olib tashlandi."
+                            elif plan["ocr_available"]:result+="\nNamunaviy kadrlarda aniq reklama belgisi topilmadi."
+                            else:result+="\nReklama yozuvlarini tekshirish imkoni bo‘lmadi."
+                            self.notify(job,result)
                         else:render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t),item)
                         status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
-                        make_cover(source,cover,item,tmp)
+                        make_cover(source,cover,item,tmp,plan["cover_times"] if plan else None)
                         status.step(3,True)
                         status.set("🖼 Muqova tayyor",1,1,True)
                         os.replace(output,ready);os.replace(cover,ready_cover)
@@ -679,6 +718,10 @@ class AutoTrailer:
                     status.set("📁 Treyler tayyor",1,1,True)
                     source.unlink(missing_ok=True)
                 except Exception as exc:
+                    if isinstance(exc,SmartEditError):
+                        self.mark(job,"failed",type(exc).__name__)
+                        status.finish(f"⚠️ Kino {job['code']}: {exc} Yangi treyler yuboring; Instagramga joylanmadi.")
+                        return
                     if isinstance(exc,InterruptedError) or not self.active(job):
                         self.mark(job,"cancelled")
                         status.finish(f"⏹ Kino {job['code']}: bekor qilindi.")
@@ -722,5 +765,6 @@ class AutoTrailer:
                 if job:self.process(job)
             except Exception as exc:LOG.warning("Trailer worker: %s",type(exc).__name__)
             self.wake.wait(10);self.wake.clear()
+
 
 
