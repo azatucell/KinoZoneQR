@@ -10,6 +10,9 @@ from smart_edit import promo_card, scene_plan
 
 class FakeAPI:
     def __init__(self): self.calls=[]
+    def upload_photo(self,chat,path,caption,markup):
+        self.calls.append(("sendPhoto",{"chat_id":chat,"caption":caption,"reply_markup":markup}))
+        return {"message_id":21}
     def upload_animation(self,chat,caption,markup):
         self.calls.append(("sendAnimationUpload",{"chat_id":chat,"caption":caption,"reply_markup":markup}))
         return {"animation":{"file_id":"welcome-file-id"}}
@@ -84,7 +87,7 @@ class KinoTests(unittest.TestCase):
             self.assertEqual(frame_layout(info)[:2],expected)
         rotated={"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":90}]}]}
         self.assertEqual(frame_layout(rotated)[:2],(1080,1920))
-        for variant in range(3):
+        for variant in range(5):
             tall={"streams":[{"codec_type":"video","width":720,"height":1280}]}
             self.assertEqual(frame_layout(tall,variant)[:3],(1080,1920,0))
 
@@ -125,6 +128,17 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(self.api.calls[-1][0],"copyMessage")
         self.assertIn("Instagramga joylash",str(self.api.calls[-1][1]))
         self.assertIn("Qayta ishlash",str(self.api.calls[-1][1]))
+        self.assertIn("Muqova tanlash",str(self.api.calls[-1][1]))
+        self.assertTrue(self.bot.auto_trailer.studio(job["id"],1))
+        self.assertIn("Sovuq aksent",str(self.api.calls[-1]))
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            cache=self.bot.auto_trailer.cache_dir()
+            shutil.copyfile(output,cache/(job["id"]+".trailer.mp4"))
+            self.assertTrue(self.bot.auto_trailer.cover_choices(job["id"],1))
+            self.assertEqual(sum(m=="sendPhoto" for m,_ in self.api.calls),3)
+            self.assertTrue(self.bot.auto_trailer.pick_cover(job["id"],1,2))
+            self.assertTrue((cache/(job["id"]+".cover.jpg")).is_file())
+        self.assertFalse(self.bot.auto_trailer.studio(job["id"],2))
         self.bot.auto_trailer.publish_approved(waiting)
         self.assertFalse(self.bot.auto_trailer.rework(job["id"],2))
         self.assertTrue(self.bot.auto_trailer.rework(job["id"],1))
@@ -151,6 +165,24 @@ class KinoTests(unittest.TestCase):
         self.message(1,video={"file_id":"movie","file_size":1624439231})
         self.assertIn("Avval qo‘shilgan",str(self.api.calls[-1]))
         self.assertEqual(len(self.db.latest()),1)
+        self.bot.save_draft(1,{})
+        self.message(1,"⚙️ Admin ofis")
+        self.message(1,"🎬 Kino qo‘shish")
+        self.message(1,"✏️ Tahrirlash")
+        self.assertIn("Original",str(self.api.calls[-1]))
+        self.bot.handle({"callback_query":{"id":"test","from":{"id":1},"message":{"chat":{"id":1},"message_id":10},"data":f"edit_field:{code}:title"}})
+        self.message(1,"Tahrirlangan kino")
+        self.assertEqual(self.db.get(code)["title"],"Tahrirlangan kino")
+        self.bot.handle({"callback_query":{"id":"test","from":{"id":1},"message":{"chat":{"id":1},"message_id":10},"data":f"edit_files:{code}:0"}})
+        self.message(1,video={"file_id":"replacement"})
+        self.assertEqual(self.db.get(code)["payload"],"replacement")
+        self.bot.report_error("Treyler",OSError("secret-token"),code)
+        self.bot.report_error("Treyler",OSError("secret-token"),code)
+        self.assertEqual(self.db.errors()[0]["count"],2)
+        self.message(1,"🛡 Xatolar")
+        self.assertIn("OSError",str(self.api.calls[-1]))
+        self.assertNotIn("secret-token",str(self.api.calls[-1]))
+
 
     def test_support_and_reply_permissions(self):
         self.message(2,"💬 Yordam")
