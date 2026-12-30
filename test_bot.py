@@ -31,7 +31,11 @@ class KinoTests(unittest.TestCase):
         self.assertIn("⚙️ Admin ofis",str(self.api.calls[-1]))
         self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
         self.message(1,"⚙️ Admin ofis")
-        self.assertIn("📸 Post yuklash",str(self.api.calls[-1]))
+        self.assertIn("🛒 Savat",str(self.api.calls[-1]))
+        for removed in ("📸 Post yuklash","🔗 Havola qo‘shish","🎞 Treyler yasash","🎭 Janrlar","🗑 Kino o‘chirish"):
+            self.assertNotIn(removed,str(self.api.calls[-1]))
+        self.message(1,"🎬 Kino qo‘shish")
+        self.assertIn("🗑 Kino o‘chirish",str(self.api.calls[-1]))
         self.message(2,"/start")
         self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
         self.assertNotIn("Admin ofis",str(self.api.calls[-1]))
@@ -50,7 +54,7 @@ class KinoTests(unittest.TestCase):
         self.assertIn("Komediya",str(self.api.calls[-1]))
         self.message(1,"Jangari")
         self.message(1,video={"file_id":"clip","file_size":1000,"duration":35})
-        self.assertIn("to‘liq kino",str(self.api.calls[-1]))
+        self.assertIn("To‘liq kino",str(self.api.calls[-1]))
         self.assertFalse(self.db.latest())
         self.message(1,video={"file_id":"movie","file_size":1624439231})
         code=self.db.latest()[0]["code"]
@@ -97,12 +101,26 @@ class KinoTests(unittest.TestCase):
         self.message(1,"Drama")
         self.message(1,video={"file_id":"clip2","file_size":2000})
         self.message(1,video={"file_id":"movie","file_size":1624439231})
-        self.assertIn("oldin qo‘shilgan",str(self.api.calls[-1]))
+        self.assertIn("Oldin qo‘shilgan",str(self.api.calls[-1]))
         self.assertEqual(len(self.db.latest()),1)
 
     def test_support_and_reply_permissions(self):
         self.message(2,"💬 Yordam")
+        self.assertEqual(self.api.calls[-1][1]["text"],"Xabar yozing.")
         self.message(2,"Salom")
+        self.assertEqual(self.db.ticket(1)["body"],"Salom")
+        for n in range(6):self.db.new_ticket(3,f"Xabar {n}")
+        self.message(1,"⚙️ Admin ofis");self.message(1,"💬 Murojaatlar")
+        self.assertIn("1/2",self.api.calls[-1][1]["text"])
+        def callback(uid,data):
+            self.bot.handle({"callback_query":{"id":"test","from":{"id":uid},"message":{"chat":{"id":uid},"message_id":10},"data":data}})
+        callback(2,"ticket:1")
+        self.assertEqual(self.api.calls[-1][0],"answerCallbackQuery")
+        callback(1,"ticket:1")
+        self.assertIn("Salom",self.api.calls[-1][1]["text"])
+        self.assertIn("ticket:2",str(self.api.calls[-1]))
+        callback(1,"answer:1")
+        self.assertEqual(self.bot.pending[1],("reply",1))
         messages=[p for m,p in self.api.calls if m=="sendMessage" and str(p["chat_id"])==DEFAULT_ARCHIVE]
         self.assertIn("🆘 YORDAM",messages[-1]["text"])
         self.assertIn("reply_1",str(messages[-1]))
@@ -113,21 +131,22 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(self.db.ticket(1)["status"],"answered")
         self.assertTrue(any(p.get("chat_id")==2 and "Javob" in p.get("text","") for _,p in self.api.calls))
 
-    def test_post_draft_and_link(self):
-        self.message(1,"⚙️ Admin ofis")
-        self.message(1,"🔗 Havola qo‘shish")
-        self.message(1,"Film | https://example.org/")
-        code=self.db.latest()[0]["code"]
-        self.message(1,"📸 Post yuklash"); self.message(1,code)
-        self.message(1,photo=[{"file_id":"p"}])
-        self.assertTrue(any(m=="copyMessage" and "INSTAGRAM POST LOYIHASI" in p.get("caption","") for m,p in self.api.calls))
-        code2=self.db.add("Archive film","link","https://t.me/c/5973142233/42")
-        self.message(2,code2)
+    def test_basket_and_existing_link(self):
+        self.bot.auto_trailer=AutoTrailer(self.bot,post_text)
+        code=self.db.add("Archive film","link","https://t.me/c/5973142233/42")
+        self.message(2,code)
         self.assertEqual(self.api.calls[-1][0],"copyMessage")
         self.assertEqual(self.api.calls[-1][1]["from_chat_id"],"-1005973142233")
-        self.message(1,"🎞 Treyler yasash")
-        self.message(1,code)
-        self.assertEqual(self.bot.pending[1][0],"trailer_media")
+        for title,state in (("Active","rendering"),("Finished","published"),("Cancelled","cancelled")):
+            c=self.db.add(title,"video",title)
+            self.bot.auto_trailer.queue(c,{"file_id":title},1)
+            with self.db.db() as db:db.execute("UPDATE trailer_jobs SET state=? WHERE code=?",(state,c))
+        self.message(1,"⚙️ Admin ofis");self.message(1,"🛒 Savat")
+        body=self.api.calls[-1][1]["text"]
+        self.assertIn("Active",body)
+        self.assertNotIn("Finished",body)
+        self.assertNotIn("Cancelled",body)
+        self.assertIn("📊 Statistika",body)
 
     def test_broadcast_and_deletion_confirmation(self):
         self.message(1,"⚙️ Admin ofis")
@@ -135,7 +154,7 @@ class KinoTests(unittest.TestCase):
         self.message(1,"📢 Ommaviy xabar"); self.message(1,"Test")
         self.assertEqual(self.bot.pending[1][0],"broadcast_confirm")
         self.message(1,"❌ Bekor qilish")
-        self.message(1,"🗑 Kino o‘chirish"); self.message(1,code)
+        self.message(1,"🎬 Kino qo‘shish"); self.message(1,"🗑 Kino o‘chirish"); self.message(1,code)
         self.assertIsNotNone(self.db.get(code))
         self.message(1,"✅ Tasdiqlash"); self.assertIsNone(self.db.get(code))
 
