@@ -14,6 +14,7 @@ import urllib.request
 import urllib.error
 from urllib.parse import urlparse, quote
 from contextlib import contextmanager
+from movie_metadata import GENRES
 
 LOG = logging.getLogger("kinozoneqr")
 CODE = re.compile(r"^[0-9]{5,8}$")
@@ -41,6 +42,17 @@ class Catalog:
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, seen TEXT DEFAULT CURRENT_TIMESTAMP);
             """)
+            columns={r[1] for r in db.execute("PRAGMA table_info(movies)")}
+            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''")):
+                if name not in columns: db.execute(f"ALTER TABLE movies ADD COLUMN {name} {definition}")
+
+    def update_metadata(self,code,title,year,genre,state="verified",source=""):
+        with self.db() as db:
+            db.execute("UPDATE movies SET title=?,year=?,genre=?,metadata_state=?,metadata_source=? WHERE code=?",(title[:200],year,genre,state,source,code))
+
+    def genre_list(self,genre):
+        with self.db() as db:
+            return db.execute("SELECT code,title,year FROM movies WHERE instr(genre,?)>0 AND metadata_state!='pending' ORDER BY created_at DESC LIMIT 20",(genre,)).fetchall()
 
     @contextmanager
     def db(self):
@@ -213,11 +225,18 @@ def admin_menu():
                      ["📊 Statistika","⚙️ Majburiy kanal"],
                      ["📢 Ommaviy xabar","🗑 Kino o‘chirish"],
                      ["🎞 Treyler yasash","✍️ Murojaatga javob"],
+                     ["🎭 Janrlar"],
                      ["🏠 Bosh menyu"]])
 
 
+def movie_title(row):
+    year=row["year"] if "year" in row.keys() else 0
+    genre=row["genre"] if "genre" in row.keys() else ""
+    return f"🎬 {row['title']}"+(f" ({year})" if year else "")+(f"\n🎭 Janr: {genre}" if genre else "")
+
+
 def post_text(row):
-    return f"🎬 {row['title']}\n\n🔑 Kino kodi: {row['code']}\nTelegram: @{BOT_USERNAME}\n" \
+    return movie_title(row)+f"\n\n🔑 Kino kodi: {row['code']}\nTelegram: @{BOT_USERNAME}\n" \
            f"https://t.me/{BOT_USERNAME}?start={row['code']}\n\n#kinozoneqr #kino #kinolar"
 
 
@@ -340,7 +359,9 @@ class Bot:
         item = self.catalog.get(code)
         if not item:
             return self.say(chat, "❌ Kino topilmadi. Kodni tekshirib qayta yuboring.")
-        title = f"🎬 {item['title']}\n🔑 Kod: {code}"
+        if item["metadata_state"]=="pending":
+            return self.say(chat,"🎞 Kino ma’lumotlari aniqlanmoqda. Keyinroq qayta urinib ko‘ring.")
+        title = movie_title(item)+f"\n🔑 Kod: {code}"
         if item["kind"] == "link":
             url=item["payload"]
             parsed=urlparse(url)
@@ -426,6 +447,14 @@ class Bot:
                     self.office_users.add(uid)
                     return self.prompt(uid,chat,"reply",f"✍️ Murojaat #{ticket} uchun javob yozing.",ticket)
                 return self.office(chat,uid,"Murojaat topilmadi yoki javob berilgan.")
+            if admin and re.fullmatch(r"film_[0-9]{5,8}",arg):
+                code=arg[5:]
+                item=self.catalog.get(code)
+                if not item or item["metadata_state"]!="pending":
+                    return self.office(chat,uid,"Tahrir kutayotgan kino topilmadi.")
+                self.office_users.add(uid)
+                return self.prompt(uid,chat,"film_metadata",
+                    f"🎬 Kino {code}. Nom | yil | janr shaklida yuboring.\nJanrlar: {', '.join(GENRES)}.\nYil noma’lum bo‘lsa 0, janr mos kelmasa - yozing.",code)
             if CODE.fullmatch(arg):
                 if not self.check_channel(uid,chat):
                     return
@@ -444,6 +473,23 @@ class Bot:
             return self.office(chat,uid,"Bekor qilindi.") if admin and uid in self.office_users else self.home(chat,uid,"Bekor qilindi.")
         mode,value=self.pending.get(uid,("",""))
         if admin and uid in self.office_users:
+            if txt=="🎭 Janrlar":
+                self.pending[uid]=("genre_list","")
+                return self.say(chat,"🎭 Kino janrini tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
+            if mode=="genre_list" and txt in GENRES:
+                rows=self.catalog.genre_list(txt)
+                return self.say(chat,"🎭 "+txt+"\n"+("\n".join(f"{r['code']} — {r['title']}"+(f" ({r['year']})" if r['year'] else "") for r in rows) or "Hozircha kino yo‘q."))
+            if mode=="film_metadata":
+                parts=[p.strip() for p in txt.split("|")]
+                if len(parts)!=3 or not parts[0] or len(parts[0])>200 or not parts[1].isdigit() or (int(parts[1])!=0 and not 1880<=int(parts[1])<=2040):
+                    return self.say(chat,"Nom | yil | janr shaklida yuboring.")
+                genres=[g.strip().casefold() for g in parts[2].split(",")]
+                if genres!=["-"] and (not genres or any(g not in {x.casefold() for x in GENRES} for g in genres)):
+                    return self.say(chat,"Janrlar: "+", ".join(GENRES)+". Mos kelmasa - yozing.")
+                if not self.auto_trailer or not self.auto_trailer.correct(value,parts[0],int(parts[1]),", ".join(g for g in GENRES if g.casefold() in genres)):
+                    return self.office(chat,uid,"Kino tahrir kutmayapti yoki topilmadi.")
+                self.pending.pop(uid,None)
+                return self.office(chat,uid,"✅ Ma’lumot saqlandi. Treyler navbatga qo‘yildi.")
             if txt=="📊 Statistika":
                 u,m,v=self.catalog.stats()
                 return self.office(chat,uid,f"📊 Foydalanuvchilar: {u}\nKinolar: {m}\nYuborishlar: {v}\nOchiq murojaatlar: {self.catalog.open_tickets()}")
@@ -454,7 +500,7 @@ class Bot:
                 sub=self.catalog.setting("subscribe_channel") or "Sozlanmagan"
                 return self.prompt(uid,chat,"channel",f"📢 Hozirgi kanal: {sub}\nYangi kanal: @kanal yoki https://t.me/kanal\nYopiq kanal: -100... | https://t.me/+...\nObunani o‘chirish uchun off yozing.")
             prompts={
-                "➕ Kino qo‘shish":("video","Video yoki video fayl yuboring. Izohga kino nomini yozing."),
+                "➕ Kino qo‘shish":("video","Tarqatish huquqingiz bor video faylni yuboring. Nom yozish shart emas: bot nomi, yili va janrini aniqlaydi."),
                 "🔗 Havola qo‘shish":("link","Kino nomi | https://... shaklida yuboring."),
                 "🗑 Kino o‘chirish":("delete","Kino kodini yuboring."),
                 "📢 Ommaviy xabar":("broadcast","Xabar matnini yuboring. Tasdiqlamaguncha yuborilmaydi."),
@@ -567,27 +613,33 @@ class Bot:
                 media=msg[kind]
                 if kind=="document" and not media.get("mime_type","").startswith("video/"):
                     return self.say(chat,"Faqat video fayl yuboring.")
+                hint=title[:200]
+                if not title and self.auto_trailer is not None: title="Aniqlanmoqda"
                 try:
                     code=self.catalog.add(title,kind,media["file_id"])
                 except ValueError as exc:
                     return self.say(chat,str(exc)+" Video izohiga kino nomini yozing.")
+                if self.auto_trailer is not None:
+                    self.catalog.update_metadata(code,title,0,"","pending")
                 archive=self.catalog.setting("archive_channel")
+                archive_message=0
                 notice=""
                 if archive:
                     try:
-                        self.api.call("copyMessage",chat_id=archive,from_chat_id=chat,message_id=msg["message_id"],
+                        copy=self.api.call("copyMessage",chat_id=archive,from_chat_id=chat,message_id=msg["message_id"],
                                       caption=f"🎬 KINO ARXIVI\n{title}\n🔑 Kod: {code}")
+                        archive_message=copy.get("message_id",0)
                         notice="\n📁 Arxivga saqlandi."
                     except (APIError,KeyError):
                         notice="\n⚠️ Arxivga nusxa yuborilmadi, kino bazada saqlandi."
                 self.pending.pop(uid,None)
                 if self.auto_trailer is not None:
                     try:
-                        self.auto_trailer.queue(code,media,chat)
-                        notice+="\n🎞 Instagram uchun avtomatik treyler navbatga qo‘shildi."
+                        self.auto_trailer.queue(code,media,chat,hint,archive,archive_message)
+                        notice+="\n🔎 Kino nomi va janri aniqlanadi, so‘ng treyler avtomatik tayyorlanadi."
                     except Exception:
                         notice+="\n⚠️ Treyler navbatga qo‘shilmadi."
-                return self.office(chat,uid,"✅ Kino saqlandi."+notice+"\n\n"+post_text(self.catalog.get(code)))
+                return self.office(chat,uid,"✅ Kino saqlandi."+notice+(f"\n🔑 Kino kodi: {code}" if self.auto_trailer is not None else "\n\n"+post_text(self.catalog.get(code))))
         if txt in {"2. 📸 Instagram","📸 Instagram"}:
             return self.say(chat,"📸 KinoZoneQR",reply_markup={"inline_keyboard":[[{"text":"Instagram","url":INSTAGRAM}]]})
         if txt in {"3. 💬 Yordam","💬 Yordam"}:
