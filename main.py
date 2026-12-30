@@ -438,6 +438,73 @@ class Bot:
             return self.home(chat,uid,"Xabar yuborilmadi. Keyinroq urinib ko‘ring.")
         return self.home(chat,uid,f"✅ Murojaatingiz adminga yuborildi. Murojaat #{ticket}")
 
+    def new_draft(self,uid):
+        try:return json.loads(self.catalog.setting(f"upload_draft:{uid}","{}"))
+        except (TypeError,ValueError):return {}
+
+    def save_draft(self,uid,draft):
+        self.catalog.set_setting(f"upload_draft:{uid}",json.dumps(draft,ensure_ascii=False))
+
+    def draft_prompt(self,chat,uid,draft):
+        self.save_draft(uid,draft)
+        self.pending[uid]=("new_flow","")
+        stage=draft["stage"]
+        if stage=="title":return self.say(chat,"🎬 Kino nomini yozing. Yil kerak emas.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="genre":return self.say(chat,"🎭 Kino janrini tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
+        if stage=="trailer":return self.say(chat,"🎞 Tarqatishga ruxsatli tayyor treylerni yuboring (5 daqiqagacha). Bot uni kesmaydi, faqat kod va logotip qo‘yadi.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        return self.say(chat,"✅ Treyler qabul qilindi. Endi to‘liq kino faylini yuboring. Avvalgi kino saqlangan bo‘lsa, uning kodini ham yozishingiz mumkin.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+
+    def video_media(self,msg):
+        kind="video" if msg.get("video") else "document"
+        media=msg.get(kind)
+        if not media:return None,None
+        if kind=="document" and not ((media.get("mime_type") or "").startswith("video/") or re.search(r"\.(mp4|mkv|mov|avi|webm|m4v)$",media.get("file_name",""),re.I)):
+            return None,None
+        return kind,media
+
+    def handle_new_movie(self,uid,chat,msg,txt):
+        draft=self.new_draft(uid)
+        if not draft:return self.draft_prompt(chat,uid,{"stage":"title"})
+        stage=draft["stage"]
+        if stage=="title":
+            if not txt or len(txt)>160:return self.say(chat,"Kino nomini 160 belgigacha yozing.")
+            draft.update(stage="genre",title=txt)
+            return self.draft_prompt(chat,uid,draft)
+        if stage=="genre":
+            if txt not in GENRES:return self.say(chat,"Pastdagi 4 janrdan birini tanlang.",reply_markup=keyboard([list(GENRES[:2]),list(GENRES[2:]),["❌ Bekor qilish"]]))
+            draft.update(stage="trailer",genre=txt)
+            return self.draft_prompt(chat,uid,draft)
+        if stage=="trailer":
+            kind,media=self.video_media(msg)
+            if not media:return self.say(chat,"Tayyor treyler video faylini yuboring.")
+            if media.get("duration",0)>300:return self.say(chat,"Treyler 5 daqiqagacha bo‘lsin. To‘liq kinoni keyingi bosqichda yuborasiz.")
+            draft.update(stage="movie",trailer={k:media[k] for k in ("file_id","file_size","file_name","duration","file_unique_id") if k in media})
+            return self.draft_prompt(chat,uid,draft)
+        if stage=="movie":
+            if not self.auto_trailer:return self.say(chat,"⚠️ Instagram treyler xizmati sozlanmagan. Ma’lumotlar saqlandi.")
+            # Re-use a previously uploaded movie when its safe unpublished job is awaiting correction.
+            if CODE.fullmatch(txt):
+                if not self.auto_trailer.queue_existing(txt,draft["title"],draft["genre"],draft["trailer"],chat):
+                    return self.say(chat,"Bu kino kodini qayta ishlash mumkin emas. To‘liq kino faylini yuboring.")
+                code=txt
+            else:
+                kind,media=self.video_media(msg)
+                if not media:return self.say(chat,"To‘liq kino video faylini yuboring.")
+                if media["file_id"]==draft["trailer"]["file_id"] or (media.get("file_unique_id") and media.get("file_unique_id")==draft["trailer"].get("file_unique_id")):
+                    return self.say(chat,"Bu treylerning o‘zi. To‘liq kino faylini yuboring.")
+                previous=self.catalog.duplicate(media)
+                if previous:return self.say(chat,f"Bu kino oldin qo‘shilgan. Qayta ishlash uchun {previous['code']} kodini yuboring.")
+                code=self.catalog.add(draft["title"],kind,media["file_id"])
+                self.catalog.set_unique(code,media)
+                self.catalog.update_metadata(code,draft["title"],0,draft["genre"],"manual")
+                try:self.auto_trailer.queue(code,media,chat,archive=self.catalog.setting("archive_channel"),trailer=draft["trailer"])
+                except Exception:
+                    self.catalog.delete(code)
+                    return self.say(chat,"⚠️ Navbatga qo‘shilmadi. To‘liq kinoni yana yuboring; treyler saqlangan.")
+            self.save_draft(uid,{})
+            self.pending.pop(uid,None)
+            return self.office(chat,uid,f"✅ Treyler qabul qilindi\n✅ Kino qabul qilindi\n✅ Nom va janr saqlandi\n🔑 Kino kodi: {code}\n🎞 Treylerga kod va logotip qo‘yiladi, keyin Instagramga joylanadi. Jarayon Navbat menyusida ko‘rinadi.")
+
     def handle(self, update):
         msg=update.get("message")
         if not msg or msg.get("chat",{}).get("type")!="private" or not msg.get("from"):
@@ -469,7 +536,7 @@ class Bot:
                     return self.office(chat,uid,"Tahrir kutayotgan kino topilmadi.")
                 self.office_users.add(uid)
                 return self.prompt(uid,chat,"film_metadata",
-                    f"🎬 Kino {code}. Nom | yil | janr shaklida yuboring.\nJanrlar: {', '.join(GENRES)}.\nYil noma’lum bo‘lsa 0, janr mos kelmasa - yozing.",code)
+                    f"🎬 Kino {code}. Nom | janr shaklida yuboring.\nJanrlar: {', '.join(GENRES)}. Yil shart emas. Yangi treyler bilan ishlash uchun Kino qo‘shish menyusidan foydalaning.",code)
             if CODE.fullmatch(arg):
                 if not self.check_channel(uid,chat):
                     return
@@ -484,10 +551,15 @@ class Bot:
             self.pending.pop(uid,None)
             return self.home(chat,uid)
         if txt=="❌ Bekor qilish":
+            if admin and self.new_draft(uid) and self.pending.get(uid,("",""))[0] in ("new_flow",""):self.save_draft(uid,{})
             self.pending.pop(uid,None)
             return self.office(chat,uid,"Bekor qilindi.") if admin and uid in self.office_users else self.home(chat,uid,"Bekor qilindi.")
         mode,value=self.pending.get(uid,("",""))
+        if admin and not mode and self.new_draft(uid) and (msg.get("video") or msg.get("document") or txt in GENRES):
+            self.office_users.add(uid);mode="new_flow"
         if admin and uid in self.office_users:
+            if txt=="➕ Kino qo‘shish":
+                return self.draft_prompt(chat,uid,self.new_draft(uid) or {"stage":"title"})
             if txt=="🛠 Navbat":
                 if not self.auto_trailer:return self.office(chat,uid,"Treyler xizmati sozlanmagan.")
                 return self.auto_trailer.list_jobs(chat)
@@ -499,8 +571,9 @@ class Bot:
                 return self.say(chat,"🎭 "+txt+"\n"+("\n".join(f"{r['code']} — {r['title']}"+(f" ({r['year']})" if r['year'] else "") for r in rows) or "Hozircha kino yo‘q."))
             if mode=="film_metadata":
                 parts=[p.strip() for p in txt.split("|")]
+                if len(parts)==2:parts=[parts[0],"0",parts[1]]
                 if len(parts)!=3 or not parts[0] or len(parts[0])>200 or not parts[1].isdigit() or (int(parts[1])!=0 and not 1880<=int(parts[1])<=2040):
-                    return self.say(chat,"Nom | yil | janr shaklida yuboring.")
+                    return self.say(chat,"Nom | janr shaklida yuboring.")
                 genres=[g.strip().casefold() for g in parts[2].split(",")]
                 if genres!=["-"] and (not genres or any(g not in {x.casefold() for x in GENRES} for g in genres)):
                     return self.say(chat,"Janrlar: "+", ".join(GENRES)+". Mos kelmasa - yozing.")
@@ -518,7 +591,6 @@ class Bot:
                 sub=self.catalog.setting("subscribe_channel") or "Sozlanmagan"
                 return self.prompt(uid,chat,"channel",f"📢 Hozirgi kanal: {sub}\nYangi kanal: @kanal yoki https://t.me/kanal\nYopiq kanal: -100... | https://t.me/+...\nObunani o‘chirish uchun off yozing.")
             prompts={
-                "➕ Kino qo‘shish":("video","Tarqatish huquqingiz bor video faylni yuboring. Nom yozish shart emas: bot nomi, yili va janrini aniqlaydi."),
                 "🔗 Havola qo‘shish":("link","Kino nomi | https://... shaklida yuboring."),
                 "🗑 Kino o‘chirish":("delete","Kino kodini yuboring."),
                 "📢 Ommaviy xabar":("broadcast","Xabar matnini yuboring. Tasdiqlamaguncha yuborilmaydi."),
@@ -529,6 +601,8 @@ class Bot:
             if txt in prompts:
                 a,b=prompts[txt]
                 return self.prompt(uid,chat,a,b)
+            if mode=="new_flow":
+                return self.handle_new_movie(uid,chat,msg,txt)
             if txt=="✅ Tasdiqlash":
                 self.pending.pop(uid,None)
                 if mode=="broadcast_confirm":
@@ -594,7 +668,7 @@ class Bot:
                 return self.prompt(uid,chat,"trailer_media","Tarqatish huquqingiz bor 20 MB gacha video parchasini yuboring. 20 soniyalik vertikal treyler tayyorlanadi. Izohga boshlanish sekundini yozishingiz mumkin (masalan 15).",txt)
             if mode=="trailer_media":
                 media=msg.get("video") or msg.get("document")
-                if not media or (msg.get("document") and not media.get("mime_type","").startswith("video/")):
+                if not media or (msg.get("document") and not (media.get("mime_type") or "").startswith("video/")):
                     return self.say(chat,"Video fayl yuboring.")
                 offset=(msg.get("caption") or "0").strip()
                 if not offset.isdigit() or int(offset)>3600:
@@ -623,48 +697,8 @@ class Bot:
                 return self.office(chat,uid,"✅ Post loyihasi arxivga yuklandi.\n\n"+post_text(item))
             if mode in {"broadcast_confirm","delete_confirm"}:
                 return self.say(chat,"Tasdiqlash yoki bekor qilish tugmasini bosing.")
-            if mode=="video" or msg.get("video") or msg.get("document"):
-                if not (msg.get("video") or msg.get("document")):
-                    return self.say(chat,"Video fayl yuboring.")
-                title=(msg.get("caption") or "").strip()
-                kind="video" if msg.get("video") else "document"
-                media=msg[kind]
-                if kind=="document" and not media.get("mime_type","").startswith("video/"):
-                    return self.say(chat,"Faqat video fayl yuboring.")
-                duplicate=self.catalog.duplicate(media)
-                if duplicate:
-                    self.pending.pop(uid,None)
-                    return self.office(chat,uid,f"⚠️ Bu video avval qo‘shilgan. Kino kodi: {duplicate['code']}. Takroran post qilinmaydi.")
-                hint=title[:200]
-                if not title and self.auto_trailer is not None: title="Aniqlanmoqda"
-                try:
-                    code=self.catalog.add(title,kind,media["file_id"])
-                except ValueError as exc:
-                    return self.say(chat,str(exc)+" Video izohiga kino nomini yozing.")
-                self.catalog.set_unique(code,media)
-                if self.auto_trailer is not None:
-                    self.catalog.update_metadata(code,title,0,"","pending")
-                archive=self.catalog.setting("archive_channel")
-                archive_message=0
-                notice=""
-                if archive and self.auto_trailer is None:
-                    try:
-                        copy=self.api.call("copyMessage",chat_id=archive,from_chat_id=chat,message_id=msg["message_id"],
-                                      caption=f"🎬 KINO ARXIVI\n{title}\n🔑 Kod: {code}")
-                        archive_message=copy.get("message_id",0)
-                        notice="\n📁 Arxivga saqlandi."
-                    except (APIError,KeyError):
-                        notice="\n⚠️ Arxivga nusxa yuborilmadi, kino bazada saqlandi."
-                self.pending.pop(uid,None)
-                if self.auto_trailer is not None:
-                    try:
-                        self.auto_trailer.queue(code,media,chat,hint,archive,archive_message)
-                        notice+="\n🔎 Kino nomi va janri aniqlanib, keyin arxivga saqlanadi. Bosqichlar shu chatda ko‘rsatiladi."
-                    except Exception:
-                        # Do not leave an unrecoverable placeholder if queue insertion failed.
-                        self.catalog.delete(code)
-                        return self.office(chat,uid,"⚠️ Navbatga qo‘shilmadi. Video faylni yana yuboring; post joylanmagan.")
-                return self.office(chat,uid,"✅ Kino saqlandi."+notice+(f"\n🔑 Kino kodi: {code}" if self.auto_trailer is not None else "\n\n"+post_text(self.catalog.get(code))))
+            if msg.get("video") or msg.get("document"):
+                return self.office(chat,uid,"Avval ➕ Kino qo‘shish tugmasini bosing.")
         if txt in {"2. 📸 Instagram","📸 Instagram"}:
             return self.say(chat,"📸 KinoZoneQR",reply_markup={"inline_keyboard":[[{"text":"Instagram","url":INSTAGRAM}]]})
         if txt in {"3. 💬 Yordam","💬 Yordam"}:
@@ -736,4 +770,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
