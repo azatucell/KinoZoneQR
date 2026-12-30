@@ -771,6 +771,7 @@ class Bot:
             if isinstance(exc,urllib.error.HTTPError):kind=f"HTTP {exc.code}"
             remedies={
                 "Instagram":"Instagram holatini va Upload-Post ulanishini tekshiring. Postni takrorlamang.",
+                "Instagram izohlari":"Upload-Post izohlar ruxsatini tekshiring. Tasdiqlanmagan javobni takrorlamang.",
                 "Treyler":"Savatdan jarayonni tekshiring. Zarur bo‘lsa, qayta ishlang.",
                 "Muqova":"Treyler tayyorligini tekshiring va muqovani qayta tanlang.",
                 "Arxiv":"Kanal va botning administrator huquqlarini tekshiring.",
@@ -1414,6 +1415,10 @@ def main():
         bot.auto_trailer.start()
     else:
         LOG.warning("Automatic Instagram trailers not configured")
+    if os.getenv("UPLOAD_POST_API_KEY", "").strip() and os.getenv("INSTAGRAM_COMMENTS_ENABLED", "1") != "0":
+        from instagram_comments import InstagramComments
+        bot.instagram_comments = InstagramComments(bot)
+        bot.instagram_comments.start()
     LOG.info("Bot started: @%s", me.get("username"))
     offset = 0
     while True:
