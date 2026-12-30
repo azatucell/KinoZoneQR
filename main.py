@@ -498,9 +498,26 @@ class Bot:
                     return self.say(chat,"⚠️ Navbatga qo‘shilmadi. To‘liq kinoni yana yuboring; treyler saqlangan.")
             self.save_draft(uid,{})
             self.pending.pop(uid,None)
-            return self.office(chat,uid,f"✅ Treyler qabul qilindi\n✅ Kino qabul qilindi\n✅ Nom va janr saqlandi\n🔑 Kino kodi: {code}\n🎞 Treylerga kod va @KinoZoneQr watermark qo‘yiladi, keyin Instagramga joylanadi. Jarayon Navbat menyusida ko‘rinadi.")
+            return self.office(chat,uid,f"✅ Treyler qabul qilindi\n✅ Kino qabul qilindi\n✅ Nom va janr saqlandi\n🔑 Kino kodi: {code}\n🎞 Treylerga kod va @KinoZoneQr watermark qo‘yiladi, keyin videoni sizga ko‘rsataman. Faqat tasdiqlasangiz Instagramga joylanadi. Jarayon Navbat menyusida ko‘rinadi.")
 
     def handle(self, update):
+        callback=update.get("callback_query")
+        if callback:
+            uid=callback.get("from",{}).get("id")
+            msg=callback.get("message") or {}
+            chat=msg.get("chat",{}).get("id")
+            data=callback.get("data","")
+            match=re.fullmatch(r"(approve|reject):([a-f0-9-]{36})",data)
+            ok=False
+            if uid in self.admins and uid==chat and match and self.auto_trailer:
+                ok=self.auto_trailer.approval_action(match.group(2),uid,match.group(1)=="approve")
+            try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"],
+                text=("✅ Tasdiqlandi" if match and match.group(1)=="approve" else "⏹ Bekor qilindi") if ok else "Bu amal mavjud emas yoki bajarilgan.")
+            except APIError:pass
+            if ok:
+                try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=msg["message_id"],reply_markup={"inline_keyboard":[]})
+                except APIError:pass
+            return
         msg=update.get("message")
         if not msg or msg.get("chat",{}).get("type")!="private" or not msg.get("from"):
             return
@@ -519,6 +536,9 @@ class Bot:
                     self.office_users.add(uid)
                     return self.prompt(uid,chat,"reply",f"✍️ Murojaat #{ticket} uchun javob yozing.",ticket)
                 return self.office(chat,uid,"Murojaat topilmadi yoki javob berilgan.")
+            if admin and re.fullmatch(r"preview_[0-9]{5,8}",arg):
+                if self.auto_trailer and self.auto_trailer.preview_again(arg[8:],uid):return
+                return self.office(chat,uid,"Tasdiqlashni kutayotgan treyler topilmadi.")
             if admin and re.fullmatch(r"(retry|cancel)_[0-9]{5,8}",arg):
                 action,code=arg.split("_",1)
                 if not self.auto_trailer:return self.office(chat,uid,"Treyler xizmati sozlanmagan.")
@@ -740,7 +760,7 @@ def main():
     offset = 0
     while True:
         try:
-            updates = api.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message"])
+            updates = api.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message","callback_query"])
         except APIError as exc:
             LOG.warning("%s; 5 seconds retry", exc)
             time.sleep(5)
@@ -762,6 +782,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
