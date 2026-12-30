@@ -69,6 +69,38 @@ def render(source, output, code, tmp, progress=None):
         raise ValueError("Treyler hajmi yaroqsiz.")
 
 
+def brand_supplied(source,output,code,tmp,progress=None):
+    info=probe(source)
+    duration=float(info["format"]["duration"])
+    if not 0.5<=duration<=300 or not any(x.get("codec_type")=="video" for x in info["streams"]):
+        raise ValueError("Treyler 5 daqiqagacha bo‘lishi kerak")
+    logo=Path(tmp)/"logo.jpg"
+    logo.write_bytes(base64.b64decode(Path(__file__).with_name("logo.b64").read_text()))
+    graph=("[0:v]scale=720:850:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+           "pad=720:1280:(ow-iw)/2:180+(850-ih)/2:color=0x101827,setsar=1,fps=30[v];"
+           "[1:v]scale=190:190[l];[v][l]overlay=(W-w)/2:1035,"
+           f"drawtext=fontcolor=white:fontsize=50:text='KINO KODI {code}':x=(w-tw)/2:y=95[out]")
+    maxrate=max(350,min(1800,int(250000/duration)))
+    args=["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-threads","2","-i",str(source),"-i",str(logo),
+          "-filter_complex_threads","1","-filter_complex",graph,"-map","[out]","-map","0:a:0?",
+          "-c:v","libx264","-preset","veryfast","-crf","24","-maxrate",f"{maxrate}k","-bufsize",f"{maxrate*2}k",
+          "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","96k",
+          "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)]
+    with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True) as proc:
+        timer=threading.Timer(max(180,duration*5),proc.kill);timer.daemon=True;timer.start()
+        try:
+            for line in proc.stdout:
+                if progress and line.startswith("out_time_us="):
+                    try:elapsed=int(line.split("=",1)[1])/1_000_000
+                    except ValueError:continue
+                    progress(min(elapsed,duration),duration)
+            if proc.wait()!=0:raise OSError("Treylerga ishlov berilmadi")
+        finally:timer.cancel()
+    if not output.exists() or not 1000<output.stat().st_size<45*1024*1024:
+        raise ValueError("Treyler fayli juda katta yoki yaroqsiz")
+    if progress:progress(duration,duration)
+
+
 def make_cover(source,output,item,tmp):
     duration=float(probe(source)["format"]["duration"])
     title=Path(tmp)/"cover_title.txt"
@@ -195,7 +227,7 @@ class Progress:
         eta=(total-current)/rate if total and rate else (0 if total and current>=total else estimated)
         bar=("█"*(pct//10)+"░"*(10-pct//10))+f" {pct}%" if pct is not None else "⏳ Foiz: hisoblanmoqda"
         msg=f"🎬 Kino kodi: {self.job['code']}\n{stage}\n{bar}\n⏱ O‘tgan: {minutes(elapsed)}\n⌛ Qolgan: {minutes(eta)}"
-        if stage=="📥 Kino yuklanmoqda" and total:
+        if stage in ("📥 Kino yuklanmoqda","📥 Treyler yuklanmoqda") and total:
             msg+=f"\n📦 {current/CHUNK:.0f} / {total/CHUNK:.0f} MB"
             if rate: msg+=f" • {rate/CHUNK:.1f} MB/s"
         self.send(msg)
@@ -231,7 +263,7 @@ class AutoTrailer:
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
             columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
-            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0")):
+            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
             db.execute("UPDATE trailer_jobs SET stage_index=1,stage_mask=stage_mask|1 WHERE state='await_metadata'")
             db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=stage_mask|31 WHERE state IN ('posting','unknown')")
@@ -244,11 +276,28 @@ class AutoTrailer:
         threading.Thread(target=self.poll_loop,daemon=True,name="instagram-status").start()
         threading.Thread(target=self.queue_view_loop,daemon=True,name="queue-view").start()
 
-    def queue(self, code, media, chat, hint="",archive="",archive_message=0):
+    def queue(self,code,media,chat,hint="",archive="",archive_message=0,trailer=None):
+        source=trailer or media
         with self.catalog.db() as db:
-            db.execute("INSERT INTO trailer_jobs(id,code,file_id,file_size,chat,state,updated,filename,hint,archive_chat,archive_message) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)",
-                       (str(uuid.uuid4()),code,media["file_id"],int(media.get("file_size") or 0),chat,int(time.time()),media.get("file_name",""),hint,archive,archive_message))
+            db.execute("""INSERT INTO trailer_jobs(id,code,file_id,file_size,chat,state,updated,filename,hint,archive_chat,archive_message,trailer_file_id,movie_file_size,stage_mask)
+                       VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
+                       (str(uuid.uuid4()),code,media["file_id"],int(source.get("file_size") or 0),chat,int(time.time()),source.get("file_name",""),hint,archive,archive_message,
+                        trailer["file_id"] if trailer else "",int(media.get("file_size") or 0),2 if trailer else 0))
         self.wake.set()
+
+    def queue_existing(self,code,title,genre,trailer,chat):
+        with self.catalog.db() as db:
+            item=db.execute("SELECT * FROM movies WHERE code=? AND kind IN ('video','document')",(code,)).fetchone()
+            job=db.execute("SELECT * FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
+            if not item or not job or job["post_started"] or job["state"] not in ("await_metadata","failed","cancelled","queued","retry_wait"):return False
+            # Preserve the existing full-movie file_id and previous archive message.
+            db.execute("UPDATE movies SET title=?,year=0,genre=?,metadata_state='manual',metadata_source='' WHERE code=?",(title,genre,code))
+            db.execute("UPDATE trailer_jobs SET state='superseded',updated=? WHERE id=?",(int(time.time()),job["id"]))
+            db.execute("""INSERT INTO trailer_jobs(id,code,file_id,file_size,chat,state,updated,filename,hint,archive_chat,archive_message,trailer_file_id,movie_file_size,stage_mask)
+                       VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
+                       (str(uuid.uuid4()),code,item["payload"],int(trailer.get("file_size") or 0),chat,int(time.time()),trailer.get("file_name",""),title,
+                        job["archive_chat"],job["archive_message"],trailer["file_id"],job["movie_file_size"] or job["file_size"],2))
+        self.wake.set();return True
 
     def cache_dir(self):
         p=Path(self.catalog.path).resolve().parent/"kino-cache";p.mkdir(exist_ok=True);return p
@@ -260,7 +309,7 @@ class AutoTrailer:
 
     def retry(self,code):
         with self.catalog.db() as db:
-            row=db.execute("SELECT * FROM trailer_jobs WHERE code=? ORDER BY updated DESC LIMIT 1",(code,)).fetchone()
+            row=db.execute("SELECT * FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
             if not row or row["state"] not in ("failed","cancelled","retry_wait") or row["post_started"]:return False
             if not db.execute("SELECT 1 FROM movies WHERE code=?",(code,)).fetchone():return False
             db.execute("UPDATE trailer_jobs SET state='queued',attempts=0,next_attempt=0,updated=?,detail='' WHERE id=?",(int(time.time()),row["id"]))
@@ -268,7 +317,7 @@ class AutoTrailer:
 
     def cancel(self,code):
         with self.catalog.db() as db:
-            row=db.execute("SELECT id,state FROM trailer_jobs WHERE code=? ORDER BY updated DESC LIMIT 1",(code,)).fetchone()
+            row=db.execute("SELECT id,state FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
             if not row or row["state"] not in ("queued","rendering","retry_wait","await_metadata","failed"):return False
             db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE id=?",(int(time.time()),row["id"]))
         self.wake.set();return True
@@ -276,11 +325,11 @@ class AutoTrailer:
     def queue_content(self):
         with self.catalog.db() as db:
             rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
-                j.detail,j.stage_index,j.stage_mask,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code
+                j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state!='superseded'
                 ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
                 WHEN 'retry_wait' THEN 2 WHEN 'failed' THEN 3 WHEN 'await_metadata' THEN 4 WHEN 'unknown' THEN 5 WHEN 'queued' THEN 6 ELSE 7 END,
                 CASE WHEN j.state='queued' THEN j.updated ELSE -j.updated END LIMIT 10""").fetchall()
-            counts={r[0]:r[1] for r in db.execute("SELECT state,count(*) FROM trailer_jobs GROUP BY state")}
+            counts={r[0]:r[1] for r in db.execute("SELECT state,count(*) FROM trailer_jobs WHERE state!='superseded' GROUP BY state")}
         labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","await_metadata":"Nom yoki janr kutilmoqda","posting":"Instagramda tekshirilmoqda","published":"Joylandi","failed":"⚠️ Yuklanmay qoldi","unknown":"Natija noaniq","cancelled":"Bekor qilindi","duplicate":"Takroriy kino"}
         msg=("🛠 Treyler navbati\n📊 Statistika\n"
              f"📥 Ishlanmoqda: {counts.get('rendering',0)} | ⏳ Navbatda: {counts.get('queued',0)}\n"
@@ -306,7 +355,7 @@ class AutoTrailer:
             elif state=="published":index=5;mask=63
             elif index<0 and state!="queued":index=0
             if state not in ("duplicate","cancelled") or index>=0:
-                for i,step in enumerate(STAGES):
+                for i,step in enumerate(("Treyler yuklash","Nom va janr kiritildi","Kod va logotip qo‘yish","Instagram muqovasi","Arxivga saqlash","Instagramga joylash") if row["trailer_file_id"] else STAGES):
                     done=bool(mask & (1<<i))
                     if i==index and state!="published" and not done:
                         symbol={"await_metadata":"⚠️","failed":"❌","unknown":"❔","cancelled":"⏹","retry_wait":"⏳","queued":"⏳"}.get(state,"🔄")
@@ -359,7 +408,7 @@ class AutoTrailer:
             rows=db.execute("SELECT id,state,updated FROM trailer_jobs").fetchall()
         for row in rows:
             # Keep interrupted downloads for a day, but stop them from filling the disk indefinitely.
-            remove=row["state"] in ("published","cancelled","unknown","duplicate") or (row["state"] in ("failed","await_metadata") and (now-row["updated"]>86400 or shutil.disk_usage(cache).free<350*CHUNK))
+            remove=row["state"] in ("published","cancelled","unknown","duplicate","superseded") or (row["state"] in ("failed","await_metadata") and (now-row["updated"]>86400 or shutil.disk_usage(cache).free<350*CHUNK))
             if remove:
                 for suffix in (".mp4",".trailer.mp4",".cover.jpg"):
                     (cache/(row["id"]+suffix)).unlink(missing_ok=True)
@@ -488,9 +537,12 @@ class AutoTrailer:
         source=cache/(job["id"]+".mp4")
         ready=cache/(job["id"]+".trailer.mp4")
         ready_cover=cache/(job["id"]+".cover.jpg")
+        supplied=bool(job["trailer_file_id"])
+        source_id=job["trailer_file_id"] or job["file_id"]
+        download_stage="📥 Treyler yuklanmoqda" if supplied else "📥 Kino yuklanmoqda"
         def download_progress(n,t):
             if not self.active(job):raise InterruptedError("Cancelled")
-            status.set("📥 Kino yuklanmoqda",n,t)
+            status.set(download_stage,n,t)
         size=job["file_size"]
         with self.bot.trailer_lock:
             with tempfile.TemporaryDirectory(prefix="kino-auto-",dir=cache.parent) as work:
@@ -508,15 +560,15 @@ class AutoTrailer:
                             needed=max(0,size-existing)+250*CHUNK
                             self.free_space(needed,job["id"])
                             if shutil.disk_usage(cache).free<needed:raise OSError("Disk full")
-                        if size and existing==size:status.set("📥 Kino yuklandi",size,size,True)
+                        if size and existing==size:status.set("📥 Treyler yuklandi" if supplied else "📥 Kino yuklandi",size,size,True)
                         elif size and size<=20*CHUNK:
-                            status.set("📥 Kino yuklanmoqda",0,size,True)
-                            self.bot.api.download_clip(job["file_id"],str(source),download_progress)
+                            status.set(download_stage,0,size,True)
+                            self.bot.api.download_clip(source_id,str(source),download_progress)
                         else:
-                            asyncio.run(asyncio.wait_for(download_large(job["file_id"],source,size,download_progress),timeout=14400))
+                            asyncio.run(asyncio.wait_for(download_large(source_id,source,size,download_progress),timeout=14400))
                         status.step(0,True)
-                        status.set("🔎 Kino nomi va janri aniqlanmoqda",0,1,True,180)
-                        if item["metadata_state"]=="pending":
+                        if not supplied:status.set("🔎 Kino nomi va janri aniqlanmoqda",0,1,True,180)
+                        if not supplied and item["metadata_state"]=="pending":
                             found=identify(source,probe(source),job["filename"],job["hint"],tmp,self.catalog.path,progress=lambda n,t:status.set("🔎 Kino titrlari o‘qilmoqda",n,t))
                             if not found or not found["genre"]:
                                 if found:self.catalog.update_metadata(job["code"],found["title"],found["year"],"","pending",found["source"])
@@ -537,8 +589,11 @@ class AutoTrailer:
                         if not item:
                             self.mark(job,"cancelled");source.unlink(missing_ok=True);return
                         status.step(1,True)
-                        status.set("🔎 Kino nomi va janri aniqlandi",1,1,True)
-                        render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t))
+                        status.set("🔎 Nom va janr kiritildi" if supplied else "🔎 Kino nomi va janri aniqlandi",1,1,True)
+                        if supplied:
+                            status.set("🎞 Kod va logotip qo‘yilmoqda",0,1,True)
+                            brand_supplied(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Kod va logotip qo‘yilmoqda",n,t))
+                        else:render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t))
                         status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
                         make_cover(source,cover,item,tmp)
@@ -597,3 +652,4 @@ class AutoTrailer:
                 if job:self.process(job)
             except Exception as exc:LOG.warning("Trailer worker: %s",type(exc).__name__)
             self.wake.wait(10);self.wake.clear()
+
