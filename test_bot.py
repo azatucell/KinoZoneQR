@@ -79,18 +79,18 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(item["genre"],"Jangari")
         caption=instagram_caption(item)
         # Layout checks for portrait, landscape, square and rotated content.
-        for w,h,expected in ((1080,1920,(1080,1920)),(1920,1080,(1080,608)),(1080,1080,(1080,1080))):
+        for w,h,expected in ((1080,1920,(764,1360)),(1920,1080,(1080,608)),(1080,1080,(1080,1080))):
             info={"streams":[{"codec_type":"video","width":w,"height":h}]}
             self.assertEqual(frame_layout(info)[:2],expected)
         rotated={"streams":[{"codec_type":"video","width":1920,"height":1080,"side_data_list":[{"rotation":90}]}]}
-        self.assertEqual(frame_layout(rotated)[:2],(1080,1920))
+        self.assertEqual(frame_layout(rotated)[:2],(764,1360))
         if shutil.which("ffmpeg") and shutil.which("ffprobe"):
             work=Path(self.temp.name)
-            for w,h in ((180,320),(320,180),(240,240)):
+            for variant,(w,h) in enumerate(((180,320),(320,180),(240,240))):
                 source=work/f"source-{w}-{h}.mp4";output=work/f"output-{w}-{h}.mp4";cover=work/f"cover-{w}-{h}.jpg"
                 subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i",f"color=c=blue:s={w}x{h}:r=25:d=0.6","-c:v","libx264","-threads","1",str(source)],check=True,timeout=20)
-                brand_supplied(source,output,code,work,item=item)
-                make_cover(source,cover,item,work)
+                brand_supplied(source,output,code,work,item=item,variant=variant)
+                make_cover(source,cover,item,work,variant=variant)
                 for path in (output,cover):
                     stream=probe(path)["streams"][0]
                     self.assertEqual((stream["width"],stream["height"]),(1080,1920))
@@ -120,11 +120,23 @@ class KinoTests(unittest.TestCase):
         self.bot.auto_trailer.send_preview(waiting,item)
         self.assertEqual(self.api.calls[-1][0],"copyMessage")
         self.assertIn("Instagramga joylash",str(self.api.calls[-1][1]))
+        self.assertIn("Qayta ishlash",str(self.api.calls[-1][1]))
         self.bot.auto_trailer.publish_approved(waiting)
-        self.assertFalse(self.bot.auto_trailer.approval_action(job["id"],2,True))
-        self.assertTrue(self.bot.auto_trailer.approval_action(job["id"],1,True))
+        self.assertFalse(self.bot.auto_trailer.rework(job["id"],2))
+        self.assertTrue(self.bot.auto_trailer.rework(job["id"],1))
         self.assertFalse(self.bot.auto_trailer.approval_action(job["id"],1,True))
-        self.assertTrue(self.bot.auto_trailer.approval_action(job["id"],1,False))
+        self.assertFalse(self.bot.auto_trailer.rework(job["id"],1))
+        with self.db.db() as db:
+            rerender=db.execute("SELECT * FROM trailer_jobs WHERE code=? AND state='queued'",(code,)).fetchone()
+            self.assertNotEqual(rerender["id"],job["id"])
+            self.assertEqual(rerender["style_variant"],1)
+            self.assertEqual(rerender["trailer_file_id"],job["trailer_file_id"])
+            self.assertEqual(rerender["post_started"],0)
+            db.execute("UPDATE trailer_jobs SET state='await_approval' WHERE id=?",(rerender["id"],))
+        self.assertFalse(self.bot.auto_trailer.approval_action(rerender["id"],2,True))
+        self.assertTrue(self.bot.auto_trailer.approval_action(rerender["id"],1,True))
+        self.assertFalse(self.bot.auto_trailer.approval_action(rerender["id"],1,True))
+        self.assertTrue(self.bot.auto_trailer.approval_action(rerender["id"],1,False))
 
         self.message(1,"➕ Kino qo‘shish")
         self.message(1,"Original")
