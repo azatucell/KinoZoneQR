@@ -228,6 +228,7 @@ class Bot:
         self.office_users=set()
         self.broadcasting = threading.Lock()
         self.trailer_lock = threading.Lock()
+        self.auto_trailer = None
 
     def check_channel(self, uid, chat):
         channel = self.catalog.setting("subscribe_channel")
@@ -580,6 +581,12 @@ class Bot:
                     except (APIError,KeyError):
                         notice="\n⚠️ Arxivga nusxa yuborilmadi, kino bazada saqlandi."
                 self.pending.pop(uid,None)
+                if self.auto_trailer is not None:
+                    try:
+                        self.auto_trailer.queue(code,media,chat)
+                        notice+="\n🎞 Instagram uchun avtomatik treyler navbatga qo‘shildi."
+                    except Exception:
+                        notice+="\n⚠️ Treyler navbatga qo‘shilmadi."
                 return self.office(chat,uid,"✅ Kino saqlandi."+notice+"\n\n"+post_text(self.catalog.get(code)))
         if txt in {"2. 📸 Instagram","📸 Instagram"}:
             return self.say(chat,"📸 KinoZoneQR",reply_markup={"inline_keyboard":[[{"text":"Instagram","url":INSTAGRAM}]]})
@@ -620,6 +627,12 @@ def main():
         api.call("setMyShortDescription",short_description="🎬 KinoZoneQR | Kino kodlari va tavsiyalar | @kinozoneqr")
     except APIError:
         LOG.warning("Bot profile metadata unavailable")
+    from auto_trailer import AutoTrailer, configured
+    if configured():
+        bot.auto_trailer=AutoTrailer(bot,post_text)
+        bot.auto_trailer.start()
+    else:
+        LOG.warning("Automatic Instagram trailers not configured")
     LOG.info("Bot started: @%s", me.get("username"))
     offset = 0
     while True:
