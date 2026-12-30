@@ -51,6 +51,9 @@ class Catalog:
                 payload TEXT NOT NULL, media_unique_id TEXT DEFAULT '',
                 archive_chat TEXT DEFAULT '', archive_message INTEGER DEFAULT 0,
                 PRIMARY KEY(code,number));
+            CREATE TABLE IF NOT EXISTS ui_messages (
+                chat INTEGER NOT NULL, message INTEGER NOT NULL, scope TEXT NOT NULL,
+                created INTEGER NOT NULL, PRIMARY KEY(chat,message));
             CREATE TABLE IF NOT EXISTS bot_errors (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, service TEXT NOT NULL, code TEXT NOT NULL,
                 kind TEXT NOT NULL, solution TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1,
@@ -248,6 +251,17 @@ class Catalog:
                 result=db.execute("UPDATE episodes SET kind=?,payload=?,media_unique_id=?,archive_chat=?,archive_message=? WHERE code=? AND number=?",
                     (kind,media["file_id"],media.get("file_unique_id",""),str(archive),mid,code,number))
             return bool(result.rowcount)
+
+    def remember_ui(self,chat,mid,scope):
+        if not isinstance(chat,int) or chat<=0 or not isinstance(mid,int) or mid<=0:return
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO ui_messages(chat,message,scope,created) VALUES(?,?,?,?)",(chat,mid,scope,int(time.time())))
+
+    def ui_ids(self,chat,scope):
+        with self.db() as db:return [r[0] for r in db.execute("SELECT message FROM ui_messages WHERE chat=? AND scope=?",(chat,scope))]
+
+    def forget_ui(self,chat,mid):
+        with self.db() as db:db.execute("DELETE FROM ui_messages WHERE chat=? AND message=?",(chat,mid))
 
     def record_error(self,service,code,kind,solution):
         now=int(time.time())
@@ -547,7 +561,32 @@ class Bot:
         threading.Thread(target=work,daemon=True).start()
         return self.office(chat,chat,"🎞 Treyler tayyorlanmoqda. Instagramga avtomatik post qilinmaydi.")
 
+    def remember_ui(self,chat,result,scope):
+        if isinstance(result,dict):self.catalog.remember_ui(chat,result.get("message_id"),scope)
+        return result
+
+    def remove_ui_message(self,chat,mid):
+        if not mid or not isinstance(chat,int) or chat<=0:return
+        try:self.api.call("deleteMessage",chat_id=chat,message_id=mid)
+        except APIError:
+            # An old Telegram message may be outside its deletion window.
+            try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=mid,reply_markup={"inline_keyboard":[]})
+            except APIError:pass
+        finally:self.catalog.forget_ui(chat,mid)
+
+    def clear_ui(self,chat,scope="menu",extra=()):
+        if scope=="menu" and self.auto_trailer:
+            with self.auto_trailer.queue_lock:self.auto_trailer.queue_views.pop(chat,None)
+        ids=set(self.catalog.ui_ids(chat,scope))
+        ids.update(x for x in extra if x)
+        for mid in ids:self.remove_ui_message(chat,mid)
+
+    def menu_message(self,chat,text,**params):
+        self.clear_ui(chat)
+        return self.remember_ui(chat,self.say(chat,text,**params),"menu")
+
     def show(self, chat, code):
+        self.clear_ui(chat)
         item = self.catalog.get(code)
         if not item:
             return self.say(chat, "❌ Kino topilmadi.")
@@ -580,6 +619,7 @@ class Bot:
         self.catalog.viewed(code)
 
     def show_episode(self,chat,code,number):
+        self.clear_ui(chat)
         item=self.catalog.get(code)
         if not item or item["release_type"]!="series" or item["metadata_state"]=="pending":
             return self.say(chat,"Serial topilmadi.")
@@ -598,7 +638,7 @@ class Bot:
 
     def episode_panel(self,chat,code,page=0,mid=None):
         item=self.catalog.get(code)
-        if not item or item["release_type"]!="series" or item["metadata_state"]=="pending":return self.say(chat,"Serial topilmadi.")
+        if not item or item["release_type"]!="series" or item["metadata_state"]=="pending":return self.menu_message(chat,"Serial topilmadi.")
         rows=self.catalog.episode_rows(code)
         pages=max(1,(len(rows)+11)//12);page=max(0,min(page,pages-1))
         buttons=[{"text":f"{r['number']}-qism","callback_data":f"ep:{code}:{r['number']}"} for r in rows[page*12:page*12+12]]
@@ -610,9 +650,10 @@ class Bot:
         text=f"{movie_title(item)}\nQismlar: {len(rows)}/{item['episode_total']}\n\n{page+1}/{pages}"
         markup={"inline_keyboard":grid}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def series_panel(self,chat,uid,page=0,mid=None):
         if uid not in self.admins or chat!=uid:return
@@ -627,9 +668,10 @@ class Bot:
         if nav:buttons.append(nav)
         markup={"inline_keyboard":buttons}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def episode_prompt(self,chat,uid,code,notice=""):
         if uid not in self.admins:return
@@ -690,10 +732,12 @@ class Bot:
         self.say(chat, "🎬 Kinolar:\n" + "\n".join(f"{r['code']} — {r['title']}" for r in rows))
 
     def home(self, chat, uid, text=None):
+        self.clear_ui(chat)
         self.office_users.discard(uid)
         return self.say(chat,text or WELCOME_TEXT,reply_markup=menu(uid in self.admins))
 
     def welcome(self,chat,uid):
+        self.clear_ui(chat)
         self.office_users.discard(uid)
         markup=menu(uid in self.admins)
         cached=self.catalog.setting("welcome_animation_file_id")
@@ -714,11 +758,11 @@ class Bot:
         if uid not in self.admins:
             return self.home(chat,uid)
         self.office_users.add(uid)
-        return self.say(chat,text or "⚙️ Admin ofis",reply_markup=admin_menu())
+        return self.menu_message(chat,text or "⚙️ Admin ofis",reply_markup=admin_menu())
 
     def movie_office(self,chat,uid,text="🎬 Kino qo‘shish"):
         self.pending.pop(uid,None)
-        return self.say(chat,text,reply_markup=movie_menu())
+        return self.menu_message(chat,text,reply_markup=movie_menu())
 
     def report_error(self,service,exc,code=""):
         # Do not expose exception strings: they can include tokens or private URLs.
@@ -761,9 +805,10 @@ class Bot:
         text=f"Tahrirlanadigan kinoni tanlang.\n\n{page+1}/{pages}" if rows else "Kinolar yo‘q."
         markup={"inline_keyboard":buttons}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def edit_detail(self,chat,uid,code,mid=None,notice=""):
         item=self.catalog.get(code)
@@ -774,14 +819,15 @@ class Bot:
                  [{"text":"🎞 Faylni almashtirish","callback_data":f"edit_files:{code}:0"}],[{"text":"⬅️ Ro‘yxat","callback_data":"edit_list:0"}]]
         markup={"inline_keyboard":buttons}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def edit_files(self,chat,uid,code,page=0,mid=None):
         item=self.catalog.get(code)
         if not item:return self.edit_panel(chat,uid,mid=mid)
-        if not self.catalog.editable(code):return self.say(chat,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
+        if not self.catalog.editable(code):return self.menu_message(chat,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
         if item["release_type"]!="series":
             return self.prompt(uid,chat,"edit_file","Yangi kino faylini yuboring.",(code,1))
         rows=self.catalog.episode_rows(code);pages=max(1,(len(rows)+11)//12);page=max(0,min(page,pages-1))
@@ -795,9 +841,10 @@ class Bot:
         markup={"inline_keyboard":buttons}
         text=f"Qismni tanlang.\n\n{page+1}/{pages}"
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def archive_caption(self,item,number):
         text=("🎞 TREYLER ARXIVI" if number==0 else "🎬 KINO ARXIVI")+"\n"+movie_title(item)+f"\n🔑 Kino kodi: {item['code']}"
@@ -826,7 +873,7 @@ class Bot:
         ok=self.update_archive_captions(code)
         notice="✅ Saqlandi." if ok else "✅ Saqlandi. Ayrim arxiv yozuvlari yangilanmadi."
         self.movie_office(chat,uid,notice)
-        return self.edit_detail(chat,uid,code)
+        return self.edit_detail(chat,uid,code,notice=notice)
 
     def edit_media(self,chat,uid,value,msg):
         code,number=value
@@ -853,7 +900,7 @@ class Bot:
             return self.say(chat,"Arxivdagi fayl almashtirilmadi. Qayta yuboring.")
         self.catalog.replace_media(code,number,kind,media,archive,mid)
         self.movie_office(chat,uid,"✅ Fayl almashtirildi. Kod o‘zgarmadi.")
-        return self.edit_detail(chat,uid,code)
+        return self.edit_detail(chat,uid,code,notice="✅ Fayl almashtirildi. Kod o‘zgarmadi.")
 
     def delete_panel(self,chat,uid,page=0,mid=None,notice=""):
         if uid not in self.admins or uid!=chat:return
@@ -871,9 +918,10 @@ class Bot:
         buttons.append([{"text":"❌ Bekor qilish","callback_data":"movie_exit"}])
         markup={"inline_keyboard":buttons}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def delete_select(self,chat,uid,code,page,mid):
         item=self.catalog.get(code)
@@ -884,9 +932,10 @@ class Bot:
         markup={"inline_keyboard":[[{"text":"✅ O‘chirish","callback_data":f"movie_ok:{code}:{nonce}"},
                                     {"text":"❌ Bekor qilish","callback_data":f"movies_del:{page}"}]]}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
     def ticket_panel(self,chat,uid,page=0,ticket=None,mid=None):
         if uid not in self.admins or chat!=uid:return
@@ -920,14 +969,15 @@ class Bot:
             buttons.append([{"text":"🔄 Yangilash","callback_data":f"tickets:{page}"}])
         markup={"inline_keyboard":buttons}
         if mid:
+            self.catalog.remember_ui(chat,mid,"menu")
             try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
             except APIError:return
-        return self.say(chat,text,reply_markup=markup)
+        return self.menu_message(chat,text,reply_markup=markup)
 
 
     def prompt(self, uid, chat, mode, text, value=""):
         self.pending[uid]=(mode,value)
-        return self.say(chat,text,reply_markup=keyboard([["❌ Bekor qilish"]]))
+        return self.menu_message(chat,text,reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def support(self, uid, chat, text):
         if not text or len(text)>3000:
@@ -969,13 +1019,13 @@ class Bot:
         self.save_draft(uid,draft)
         self.pending[uid]=("new_flow","")
         stage=draft["stage"]
-        if stage=="title":return self.say(chat,"Kino nomini yozing.",reply_markup=keyboard([["❌ Bekor qilish"]]))
-        if stage=="language":return self.say(chat,"Tilni tanlang.",reply_markup=keyboard([list(LANGUAGES),["❌ Bekor qilish"]]))
-        if stage=="release_type":return self.say(chat,"Turini tanlang.",reply_markup=keyboard([list(RELEASE_TYPES),["❌ Bekor qilish"]]))
-        if stage=="episode_total":return self.say(chat,"Qismlar sonini yozing (2–999).",reply_markup=keyboard([["❌ Bekor qilish"]]))
-        if stage=="genre":return self.say(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
-        if stage=="trailer":return self.say(chat,"Treyler yuboring (5 daqiqagacha).",reply_markup=keyboard([["❌ Bekor qilish"]]))
-        return self.say(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yoki mavjud kino kodini yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="title":return self.menu_message(chat,"Kino nomini yozing.",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="language":return self.menu_message(chat,"Tilni tanlang.",reply_markup=keyboard([list(LANGUAGES),["❌ Bekor qilish"]]))
+        if stage=="release_type":return self.menu_message(chat,"Turini tanlang.",reply_markup=keyboard([list(RELEASE_TYPES),["❌ Bekor qilish"]]))
+        if stage=="episode_total":return self.menu_message(chat,"Qismlar sonini yozing (2–999).",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="genre":return self.menu_message(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
+        if stage=="trailer":return self.menu_message(chat,"Treyler yuboring (5 daqiqagacha).",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        return self.menu_message(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yoki mavjud kino kodini yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def video_media(self,msg):
         kind="video" if msg.get("video") else "document"
@@ -1085,9 +1135,7 @@ class Bot:
                     elif style_id:ok=self.auto_trailer.rework(style_id,chat,int(variant))
                     else:ok=self.auto_trailer.pick_cover(cover_id,chat,int(number))
                     if not ok:return self.say(chat,"Amal mavjud emas. Treylerni qayta oching.")
-                    if style_id:
-                        try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=mid,reply_markup={"inline_keyboard":[]})
-                        except APIError:pass
+                    if style_id and mid:self.remove_ui_message(chat,mid)
                     return
                 page,selected,code,field,files,files_page,part_code,part=editing.groups()
                 if page is not None:return self.edit_panel(chat,uid,int(page),mid)
@@ -1102,7 +1150,7 @@ class Bot:
                 if field=="title":return self.prompt(uid,chat,"edit_title","Yangi nomni yozing.",code)
                 self.pending[uid]=("edit_"+field,code)
                 rows=[list(LANGUAGES)] if field=="language" else [list(GENRES[:3]),list(GENRES[3:])]
-                return self.say(chat,"Tilni tanlang." if field=="language" else "Janrni tanlang.",reply_markup=keyboard(rows+[["❌ Bekor qilish"]]))
+                return self.menu_message(chat,"Tilni tanlang." if field=="language" else "Janrni tanlang.",reply_markup=keyboard(rows+[["❌ Bekor qilish"]]))
             movie_match=re.fullmatch(r"movies_del:([0-9]{1,9})|movie_del:([0-9]{5,8}):([0-9]{1,9})|movie_ok:([0-9]{5,8}):([a-f0-9]{12})|movie_exit",data)
             if movie_match:
                 try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"])
@@ -1146,9 +1194,12 @@ class Bot:
             try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"],
                 text={"approve":"✅ Tasdiqlandi","reject":"⏹ Bekor qilindi","rework":"🔄 Qayta ishlanmoqda"}.get(match.group(1),"") if ok else "Bu amal mavjud emas yoki bajarilgan.")
             except APIError:pass
-            if ok:
-                try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=msg["message_id"],reply_markup={"inline_keyboard":[]})
-                except APIError:pass
+            if ok and match:
+                if match.group(1) in ("rework","reject"):
+                    self.remove_ui_message(chat,msg.get("message_id"))
+                else:
+                    try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=msg["message_id"],reply_markup={"inline_keyboard":[]})
+                    except APIError:pass
             return
         msg=update.get("message")
         if not msg or msg.get("chat",{}).get("type")!="private" or not msg.get("from"):
@@ -1235,7 +1286,7 @@ class Bot:
                 return self.office(chat,uid,f"📊 Foydalanuvchilar: {u}\nKinolar: {m}\nYuborishlar: {v}\nOchiq murojaatlar: {self.catalog.open_tickets()}")
             if txt=="📁 Kino arxivi":
                 arc=self.catalog.setting("archive_channel") or "Sozlanmagan"
-                return self.say(chat,f"📁 Arxiv: {arc}\nOxirgi kinolar:\n"+"\n".join(f"{r['code']} — {r['title']}" for r in self.catalog.latest()),reply_markup=admin_menu())
+                return self.menu_message(chat,f"📁 Arxiv: {arc}\nOxirgi kinolar:\n"+"\n".join(f"{r['code']} — {r['title']}" for r in self.catalog.latest()),reply_markup=admin_menu())
             if txt=="⚙️ Majburiy kanal":
                 sub=self.catalog.setting("subscribe_channel") or "Sozlanmagan"
                 return self.prompt(uid,chat,"channel",f"📢 Kanal: {sub}\n@kanal yoki -100... | https://t.me/+... yuboring.\nO‘chirish: off")
@@ -1310,7 +1361,7 @@ class Bot:
                 if not txt or len(txt)>3500:
                     return self.say(chat,"Xabar yozing (3500 belgigacha).")
                 self.pending[uid]=("broadcast_confirm",txt)
-                return self.say(chat,"📢 Ommaviy xabar:\n"+txt,reply_markup=keyboard([["✅ Tasdiqlash","❌ Bekor qilish"]]))
+                return self.menu_message(chat,"📢 Ommaviy xabar:\n"+txt,reply_markup=keyboard([["✅ Tasdiqlash","❌ Bekor qilish"]]))
             if mode in {"delete_list","delete_confirm"}:
                 return self.say(chat,"Ro‘yxatdan tanlang.")
             if mode=="broadcast_confirm":
@@ -1318,7 +1369,7 @@ class Bot:
             if msg.get("video") or msg.get("document"):
                 return self.office(chat,uid,"Kino qo‘shishni tanlang.")
         if txt in {"2. 📸 Instagram","📸 Instagram"}:
-            return self.say(chat,"📸 KinoZoneQR",reply_markup={"inline_keyboard":[[{"text":"Instagram","url":INSTAGRAM}]]})
+            return self.menu_message(chat,"📸 KinoZoneQR",reply_markup={"inline_keyboard":[[{"text":"Instagram","url":INSTAGRAM}]]})
         if txt in {"3. 💬 Yordam","💬 Yordam"}:
             self.office_users.discard(uid)
             return self.prompt(uid,chat,"support","Xabar yozing.")
@@ -1328,7 +1379,7 @@ class Bot:
         if not self.check_channel(uid,chat):
             return
         if txt in {"1. 🔎 Kino kodi","1. 🔎 Kino kodi orqali izlash","🔎 Kino kodi"}:
-            return self.say(chat,"Kino kodini yuboring.")
+            return self.menu_message(chat,"Kino kodini yuboring.")
         if CODE.fullmatch(txt):
             return self.show(chat,txt)
         return self.home(chat,uid,"Kino kodini yuboring.")
