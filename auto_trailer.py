@@ -47,7 +47,8 @@ def instagram_caption(item):
     _,hook,tag=genre_style(item)
     genre=item["genre"] or ""
     title=item["title"]
-    return (f"🎬 {title}\n{hook}\n"+(f"🎭 {genre}\n" if genre else "")+
+    language={"uz":"O‘zbekcha","ru":"Русский","kk":"Қазақша"}.get(item["language"],"") if "language" in item.keys() else ""
+    return (f"🎬 {title}\n{hook}\n"+(f"🎭 {genre}\n" if genre else "")+(f"🌐 {language}\n" if language else "")+
             f"\n🔑 Kino kodi: {item['code']}\n📲 Telegramda @kinozoneqrbot ni oching va kodni yuboring.\n"
             "🍿 Kinoni birga tomosha qiladigan do‘stingizga ulashing!\n"
             "Yangi kinolar uchun @KinoZoneQr ga obuna bo‘ling.\n\n"
@@ -295,6 +296,25 @@ async def download_large(file_id,dest,size,progress):
                 f.flush()
             if current>size: raise ValueError("Video hajmi mos emas")
     if dest.stat().st_size!=size: raise ValueError("Kino to‘liq yuklanmadi")
+
+
+def delete_archived_messages(refs):
+    """Fallback for known archive messages the HTTP API could not delete."""
+    if not all(os.getenv(k) for k in ("API_ID","API_HASH","BOT_TOKEN")):return False
+    async def remove():
+        from pyrogram import Client
+        async with Client("kino-archive-delete",api_id=int(os.environ["API_ID"]),api_hash=os.environ["API_HASH"],
+                          bot_token=os.environ["BOT_TOKEN"],in_memory=True,no_updates=True) as app:
+            for archive,mid in refs:
+                peer=int(archive) if str(archive).lstrip("-").isdigit() else archive
+                result=await app.get_messages(peer,int(mid))
+                if not result or getattr(result,"empty",False):continue
+                await app.delete_messages(peer,[int(mid)],revoke=True)
+                result=await app.get_messages(peer,int(mid))
+                if result and not getattr(result,"empty",False):return False
+            return True
+    try:return asyncio.run(asyncio.wait_for(remove(),timeout=45))
+    except Exception:LOG.warning("Archive deletion could not be confirmed");return False
 
 
 def upload_api(path, data=None, headers=None,timeout=90):
@@ -630,6 +650,7 @@ class AutoTrailer:
         archive=job["archive_chat"] or self.catalog.setting("archive_channel")
         if not archive:raise OSError("Archive not configured")
         caption="🎬 KINO ARXIVI\n"+self.caption(item)
+        if "release_type" in item.keys() and item["release_type"]=="series":caption+=f"\n🎞 Qism: 1/{item['episode_total']}"
         try:
             if job["archive_message"]:
                 self.bot.api.call("editMessageCaption",chat_id=archive,message_id=job["archive_message"],caption=caption)
