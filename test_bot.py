@@ -80,6 +80,18 @@ class KinoTests(unittest.TestCase):
         self.assertTrue(self.bot.auto_trailer.cancel(code))
         self.assertTrue(self.bot.auto_trailer.retry(code))
         self.assertFalse(self.bot.auto_trailer.retry(code))
+        with self.db.db() as db:
+            db.execute("UPDATE trailer_jobs SET state='await_approval',trailer_archive_message=12 WHERE id=?",(job["id"],))
+            waiting=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
+        self.bot.auto_trailer.send_preview(waiting,item)
+        self.assertEqual(self.api.calls[-1][0],"copyMessage")
+        self.assertIn("Instagramga joylash",str(self.api.calls[-1][1]))
+        self.bot.auto_trailer.publish_approved(waiting)
+        self.assertFalse(self.bot.auto_trailer.approval_action(job["id"],2,True))
+        self.assertTrue(self.bot.auto_trailer.approval_action(job["id"],1,True))
+        self.assertFalse(self.bot.auto_trailer.approval_action(job["id"],1,True))
+        self.assertTrue(self.bot.auto_trailer.approval_action(job["id"],1,False))
+
         self.message(1,"➕ Kino qo‘shish")
         self.message(1,"Original")
         self.message(1,"Drama")
@@ -128,6 +140,7 @@ class KinoTests(unittest.TestCase):
         self.message(1,"✅ Tasdiqlash"); self.assertIsNone(self.db.get(code))
 
 if __name__=="__main__": unittest.main()
+
 
 
 
