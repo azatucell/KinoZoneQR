@@ -12,7 +12,7 @@ class FakeAPI:
     def __init__(self): self.calls=[]
     def upload_photo(self,chat,path,caption,markup):
         self.calls.append(("sendPhoto",{"chat_id":chat,"caption":caption,"reply_markup":markup}))
-        return {"message_id":21}
+        return {"message_id":100+len(self.calls)}
     def upload_animation(self,chat,caption,markup):
         self.calls.append(("sendAnimationUpload",{"chat_id":chat,"caption":caption,"reply_markup":markup}))
         return {"animation":{"file_id":"welcome-file-id"}}
@@ -20,7 +20,7 @@ class FakeAPI:
         self.calls.append((method, params))
         if method=="getMe": return {"id":99}
         if method=="deleteMessage":return True
-        if method in ("sendVideo","sendDocument"):return {"message_id":100+len(self.calls)}
+        if method in ("sendVideo","sendDocument","sendMessage","copyMessage"):return {"message_id":100+len(self.calls)}
         if method=="getChat": return {"id":-1005973142233,"type":"channel"}
         if method=="getChatMember": return {"status":"administrator" if params["user_id"]==99 else "left","can_post_messages":True}
         return {}
@@ -46,7 +46,10 @@ class KinoTests(unittest.TestCase):
         self.assertIn("🛒 Savat",str(self.api.calls[-1]))
         for removed in ("📸 Post yuklash","🔗 Havola qo‘shish","🎞 Treyler yasash","🎭 Janrlar","🗑 Kino o‘chirish"):
             self.assertNotIn(removed,str(self.api.calls[-1]))
+        old_menu=self.db.ui_ids(1,"menu")
         self.message(1,"🎬 Kino qo‘shish")
+        self.assertTrue(old_menu)
+        self.assertTrue(all(any(m=="deleteMessage" and p.get("message_id")==mid for m,p in self.api.calls) for mid in old_menu))
         self.assertIn("🗑 Kino o‘chirish",str(self.api.calls[-1]))
         self.message(2,"/start")
         self.assertEqual(self.api.calls[-1][0],"sendAnimation")
@@ -136,12 +139,20 @@ class KinoTests(unittest.TestCase):
             shutil.copyfile(output,cache/(job["id"]+".trailer.mp4"))
             self.assertTrue(self.bot.auto_trailer.cover_choices(job["id"],1))
             self.assertEqual(sum(m=="sendPhoto" for m,_ in self.api.calls),3)
+            mids=self.db.ui_ids(1,"cover:"+job["id"])
+            self.assertEqual(len(mids),3)
             self.assertTrue(self.bot.auto_trailer.pick_cover(job["id"],1,2))
+            self.assertFalse(self.db.ui_ids(1,"cover:"+job["id"]))
+            removed={p["message_id"] for m,p in self.api.calls if m=="deleteMessage" and p["chat_id"]==1}
+            self.assertTrue(set(mids)<=removed)
             self.assertTrue((cache/(job["id"]+".cover.jpg")).is_file())
         self.assertFalse(self.bot.auto_trailer.studio(job["id"],2))
         self.bot.auto_trailer.publish_approved(waiting)
         self.assertFalse(self.bot.auto_trailer.rework(job["id"],2))
+        preview_ids=self.db.ui_ids(1,"preview:"+job["id"])
+        self.assertTrue(preview_ids)
         self.assertTrue(self.bot.auto_trailer.rework(job["id"],1))
+        self.assertFalse(self.db.ui_ids(1,"preview:"+job["id"]))
         self.assertFalse(self.bot.auto_trailer.approval_action(job["id"],1,True))
         self.assertFalse(self.bot.auto_trailer.rework(job["id"],1))
         with self.db.db() as db:
@@ -217,7 +228,7 @@ class KinoTests(unittest.TestCase):
         self.message(2,code)
         self.assertEqual(self.api.calls[-1][0],"copyMessage")
         self.assertEqual(self.api.calls[-1][1]["from_chat_id"],"-1005973142233")
-        for title,state in (("Active","rendering"),("Finished","published"),("Cancelled","cancelled")):
+        for title,state in (("Active","rendering"),("Finished","published"),("Cancelled","cancelled"),("Failed","failed")):
             c=self.db.add(title,"video",title)
             self.bot.auto_trailer.queue(c,{"file_id":title},1)
             with self.db.db() as db:db.execute("UPDATE trailer_jobs SET state=? WHERE code=?",(state,c))
@@ -226,7 +237,9 @@ class KinoTests(unittest.TestCase):
         self.assertIn("Active",body)
         self.assertNotIn("Finished",body)
         self.assertNotIn("Cancelled",body)
-        self.assertIn("📊 Statistika",body)
+        self.assertNotIn("Failed",body)
+        self.assertNotIn("📊 Statistika",body)
+        self.assertIn("Foiz:",body)
         self.message(1,"➕ Kino qo‘shish");self.message(1,"Serial")
         self.message(1,"🇰🇿 Қазақша");self.message(1,"📺 Serial");self.message(1,"3");self.message(1,"Drama")
         self.message(1,video={"file_id":"series-clip","file_size":1000,"duration":10})
@@ -254,7 +267,7 @@ class KinoTests(unittest.TestCase):
         self.assertIn("arxivdan",self.bot.delete_with_archive(serial))
         self.assertIsNone(self.db.get(serial))
         self.assertEqual(len(self.db.episode_rows(serial)),0)
-        deleted=[p["message_id"] for m,p in self.api.calls if m=="deleteMessage"]
+        deleted=[p["message_id"] for m,p in self.api.calls if m=="deleteMessage" and str(p["chat_id"])==DEFAULT_ARCHIVE]
         self.assertIn(901,deleted);self.assertIn(902,deleted)
         self.assertEqual(len(deleted),4)
 
