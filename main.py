@@ -51,6 +51,10 @@ class Catalog:
                 payload TEXT NOT NULL, media_unique_id TEXT DEFAULT '',
                 archive_chat TEXT DEFAULT '', archive_message INTEGER DEFAULT 0,
                 PRIMARY KEY(code,number));
+            CREATE TABLE IF NOT EXISTS bot_errors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, service TEXT NOT NULL, code TEXT NOT NULL,
+                kind TEXT NOT NULL, solution TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 1,
+                updated INTEGER NOT NULL, UNIQUE(service,code,kind));
             CREATE TABLE IF NOT EXISTS retired_codes (code TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tickets (
@@ -60,7 +64,7 @@ class Catalog:
                 id INTEGER PRIMARY KEY, seen TEXT DEFAULT CURRENT_TIMESTAMP);
             """)
             columns={r[1] for r in db.execute("PRAGMA table_info(movies)")}
-            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''"),("media_unique_id","TEXT DEFAULT ''"),("language","TEXT DEFAULT ''"),("release_type","TEXT NOT NULL DEFAULT 'movie'"),("episode_total","INTEGER NOT NULL DEFAULT 1")):
+            for name,definition in (("year","INTEGER DEFAULT 0"),("genre","TEXT DEFAULT ''"),("metadata_state","TEXT DEFAULT 'manual'"),("metadata_source","TEXT DEFAULT ''"),("media_unique_id","TEXT DEFAULT ''"),("language","TEXT DEFAULT ''"),("release_type","TEXT NOT NULL DEFAULT 'movie'"),("episode_total","INTEGER NOT NULL DEFAULT 1"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE movies ADD COLUMN {name} {definition}")
 
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
@@ -204,12 +208,66 @@ class Catalog:
                        (code,number,kind,media["file_id"],uid,str(archive),int(message)))
             return True
 
+    def editable(self,code):
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM movies WHERE code=?",(code,)).fetchone():return False
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
+                if db.execute("SELECT 1 FROM trailer_jobs WHERE code=? AND state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','posting')",(code,)).fetchone():return False
+            return True
+
+    def archive_refs(self,code):
+        # Tuple: channel, message, episode number (0 identifies trailer).
+        with self.db() as db:
+            refs=set()
+            for r in db.execute("SELECT archive_chat,archive_message FROM movies WHERE code=? AND archive_message>0",(code,)):
+                if r[0]:refs.add((r[0],r[1],1))
+            for r in db.execute("SELECT archive_chat,archive_message,number FROM episodes WHERE code=? AND archive_message>0",(code,)):
+                if r[0]:refs.add(tuple(r))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
+                for r in db.execute("SELECT archive_chat,archive_message,trailer_archive_message FROM trailer_jobs WHERE code=?",(code,)):
+                    if r[0]:
+                        if r[1]:refs.add((r[0],r[1],1))
+                        if r[2]:refs.add((r[0],r[2],0))
+            return sorted(refs)
+
+    def edit_field(self,code,field,value):
+        if field not in ("title","language","genre"):return False
+        with self.db() as db:
+            return bool(db.execute(f"UPDATE movies SET {field}=? WHERE code=?",(value,code)).rowcount)
+
+    def replace_media(self,code,number,kind,media,archive,mid):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if number==1:
+                result=db.execute("UPDATE movies SET kind=?,payload=?,media_unique_id=?,archive_chat=?,archive_message=? WHERE code=?",
+                    (kind,media["file_id"],media.get("file_unique_id",""),str(archive),mid,code))
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
+                    db.execute("UPDATE trailer_jobs SET file_id=?,archive_chat=?,archive_message=?,movie_file_size=? WHERE code=? AND state IN ('cancelled','failed','duplicate','superseded') AND post_started=0",
+                        (media["file_id"],str(archive),mid,int(media.get("file_size") or 0),code))
+            else:
+                result=db.execute("UPDATE episodes SET kind=?,payload=?,media_unique_id=?,archive_chat=?,archive_message=? WHERE code=? AND number=?",
+                    (kind,media["file_id"],media.get("file_unique_id",""),str(archive),mid,code,number))
+            return bool(result.rowcount)
+
+    def record_error(self,service,code,kind,solution):
+        now=int(time.time())
+        with self.db() as db:
+            row=db.execute("SELECT updated FROM bot_errors WHERE service=? AND code=? AND kind=?",(service,code,kind)).fetchone()
+            db.execute("""INSERT INTO bot_errors(service,code,kind,solution,updated) VALUES(?,?,?,?,?)
+                          ON CONFLICT(service,code,kind) DO UPDATE SET count=count+1,solution=excluded.solution,updated=excluded.updated""",
+                       (service,code,kind,solution,now))
+            return not row or now-row[0]>3600
+
+    def errors(self):
+        with self.db() as db:return db.execute("SELECT * FROM bot_errors ORDER BY updated DESC LIMIT 10").fetchall()
+
     def prepare_archive_delete(self,code):
         # Commit cancellation before touching archive so the worker cannot submit after this step.
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM movies WHERE code=?",(code,)).fetchone():return None
             refs={(r[0],r[1]) for r in db.execute("SELECT archive_chat,archive_message FROM episodes WHERE code=? AND archive_message>0",(code,)) if r[0]}
+            refs.update((r[0],r[1]) for r in db.execute("SELECT archive_chat,archive_message FROM movies WHERE code=? AND archive_message>0",(code,)) if r[0])
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():
                 if db.execute("SELECT 1 FROM trailer_jobs WHERE code=? AND state='posting'",(code,)).fetchone():return None
                 db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE code=? AND state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','failed')",(int(time.time()),code))
@@ -314,6 +372,20 @@ class Telegram:
         if not result.get("ok"):raise APIError("Animatsiya yuborilmadi")
         return result["result"]
 
+    def upload_photo(self,chat,path,caption,markup):
+        boundary="kinozoneqr"+secrets.token_hex(16)
+        parts=[]
+        for name,value in {"chat_id":str(chat),"caption":caption,"reply_markup":json.dumps(markup,ensure_ascii=False)}.items():
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode())
+        data=b"".join(parts)+Path(path).read_bytes()+f"\r\n--{boundary}--\r\n".encode()
+        req=urllib.request.Request(self.url+"sendPhoto",data,{"Content-Type":"multipart/form-data; boundary="+boundary})
+        try:
+            with urllib.request.urlopen(req,timeout=45) as res:result=json.load(res)
+        except (OSError,ValueError):raise APIError("Muqova yuborilmadi") from None
+        if not result.get("ok"):raise APIError("Muqova yuborilmadi")
+        return result["result"]
+
     def call(self, method, **params):
         req = urllib.request.Request(self.url + method, json.dumps(params).encode(),
                                      {"Content-Type": "application/json"})
@@ -346,11 +418,11 @@ def menu(admin=False):
 def admin_menu():
     return keyboard([["🎬 Kino qo‘shish","🛒 Savat","📁 Kino arxivi"],
                      ["📊 Statistika","⚙️ Majburiy kanal","📢 Ommaviy xabar"],
-                     ["💬 Murojaatlar"],["🏠 Bosh menyu"]])
+                     ["💬 Murojaatlar","🛡 Xatolar"],["🏠 Bosh menyu"]])
 
 
 def movie_menu():
-    return keyboard([["➕ Kino qo‘shish","➕ Qism qo‘shish","🗑 Kino o‘chirish"],["⬅️ Admin ofis"]])
+    return keyboard([["➕ Kino qo‘shish","➕ Qism qo‘shish","✏️ Tahrirlash"],["🗑 Kino o‘chirish"],["⬅️ Admin ofis"]])
 
 
 def movie_title(row):
@@ -606,6 +678,7 @@ class Bot:
             if failed:
                 from auto_trailer import delete_archived_messages
                 if not delete_archived_messages(failed):
+                    self.report_error("Arxiv",APIError(),code)
                     return "Arxivdagi barcha fayllar o‘chirilmadi. Bot huquqlarini tekshirib, qayta urining."
             if not self.catalog.delete(code):return "Kino o‘chirilmadi."
             return "✅ Kino bot va arxivdan o‘chirildi." if refs else "✅ Kino o‘chirildi. Arxivda bog‘langan fayl yo‘q."
@@ -646,6 +719,141 @@ class Bot:
     def movie_office(self,chat,uid,text="🎬 Kino qo‘shish"):
         self.pending.pop(uid,None)
         return self.say(chat,text,reply_markup=movie_menu())
+
+    def report_error(self,service,exc,code=""):
+        # Do not expose exception strings: they can include tokens or private URLs.
+        try:
+            kind=type(exc).__name__
+            if isinstance(exc,urllib.error.HTTPError):kind=f"HTTP {exc.code}"
+            remedies={
+                "Instagram":"Instagram holatini va Upload-Post ulanishini tekshiring. Postni takrorlamang.",
+                "Treyler":"Savatdan jarayonni tekshiring. Zarur bo‘lsa, qayta ishlang.",
+                "Muqova":"Treyler tayyorligini tekshiring va muqovani qayta tanlang.",
+                "Arxiv":"Kanal va botning administrator huquqlarini tekshiring.",
+                "Xabar":"Qayta urinib ko‘ring.",
+                "Bot":"Hosting jurnalini tekshiring.",
+            }
+            solution=remedies.get(service,"Savat va hosting holatini tekshiring.")
+            if self.catalog.record_error(service,code,kind,solution):
+                for admin in self.admins:
+                    try:self.say(admin,f"⚠️ {service} xatosi"+(f" • {code}" if code else "")+f"\n{kind}\nYechim: {solution}")
+                    except Exception:pass
+        except Exception:LOG.warning("Error monitor unavailable")
+
+    def error_panel(self,chat,uid):
+        if uid not in self.admins:return
+        rows=self.catalog.errors()
+        text="🛡 Xatolar"
+        for r in rows:
+            text+=f"\n\n{r['service']}"+(f" • {r['code']}" if r["code"] else "")+f"\n{r['kind']} · {r['count']} marta\nYechim: {r['solution']}"
+        if not rows:text+="\nXatolar qayd etilmagan."
+        return self.office(chat,uid,text[:3900])
+
+    def edit_panel(self,chat,uid,page=0,mid=None):
+        if uid not in self.admins or uid!=chat:return
+        self.office_users.add(uid);self.pending[uid]=("edit_list","")
+        rows,page,pages=self.catalog.movie_page(page)
+        buttons=[[{"text":f"{r['title'][:50]} · {r['code']}","callback_data":f"edit_movie:{r['code']}"}] for r in rows]
+        nav=[]
+        if page>0:nav.append({"text":"◀️","callback_data":f"edit_list:{page-1}"})
+        if page+1<pages:nav.append({"text":"▶️","callback_data":f"edit_list:{page+1}"})
+        if nav:buttons.append(nav)
+        text=f"Tahrirlanadigan kinoni tanlang.\n\n{page+1}/{pages}" if rows else "Kinolar yo‘q."
+        markup={"inline_keyboard":buttons}
+        if mid:
+            try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
+            except APIError:return
+        return self.say(chat,text,reply_markup=markup)
+
+    def edit_detail(self,chat,uid,code,mid=None,notice=""):
+        item=self.catalog.get(code)
+        if not item:return self.edit_panel(chat,uid,mid=mid)
+        self.office_users.add(uid);self.pending[uid]=("edit_list","")
+        text=(notice+"\n\n" if notice else "")+movie_title(item)+f"\n🔑 Kino kodi: {code}"
+        buttons=[[{"text":"✏️ Nomi","callback_data":f"edit_field:{code}:title"},{"text":"🌐 Tili","callback_data":f"edit_field:{code}:language"},{"text":"🎭 Janri","callback_data":f"edit_field:{code}:genre"}],
+                 [{"text":"🎞 Faylni almashtirish","callback_data":f"edit_files:{code}:0"}],[{"text":"⬅️ Ro‘yxat","callback_data":"edit_list:0"}]]
+        markup={"inline_keyboard":buttons}
+        if mid:
+            try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
+            except APIError:return
+        return self.say(chat,text,reply_markup=markup)
+
+    def edit_files(self,chat,uid,code,page=0,mid=None):
+        item=self.catalog.get(code)
+        if not item:return self.edit_panel(chat,uid,mid=mid)
+        if not self.catalog.editable(code):return self.say(chat,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
+        if item["release_type"]!="series":
+            return self.prompt(uid,chat,"edit_file","Yangi kino faylini yuboring.",(code,1))
+        rows=self.catalog.episode_rows(code);pages=max(1,(len(rows)+11)//12);page=max(0,min(page,pages-1))
+        choices=[{"text":f"{r['number']}-qism","callback_data":f"edit_part:{code}:{r['number']}"} for r in rows[page*12:page*12+12]]
+        buttons=[choices[i:i+3] for i in range(0,len(choices),3)]
+        nav=[]
+        if page>0:nav.append({"text":"◀️","callback_data":f"edit_files:{code}:{page-1}"})
+        if page+1<pages:nav.append({"text":"▶️","callback_data":f"edit_files:{code}:{page+1}"})
+        if nav:buttons.append(nav)
+        buttons.append([{"text":"⬅️ Orqaga","callback_data":f"edit_movie:{code}"}])
+        markup={"inline_keyboard":buttons}
+        text=f"Qismni tanlang.\n\n{page+1}/{pages}"
+        if mid:
+            try:return self.api.call("editMessageText",chat_id=chat,message_id=mid,text=text,reply_markup=markup)
+            except APIError:return
+        return self.say(chat,text,reply_markup=markup)
+
+    def archive_caption(self,item,number):
+        text=("🎞 TREYLER ARXIVI" if number==0 else "🎬 KINO ARXIVI")+"\n"+movie_title(item)+f"\n🔑 Kino kodi: {item['code']}"
+        if number>0 and item["release_type"]=="series":text+=f"\n🎞 Qism: {number}/{item['episode_total']}"
+        return text[:1024]
+
+    def update_archive_captions(self,code):
+        item=self.catalog.get(code);ok=True
+        for archive,mid,number in self.catalog.archive_refs(code):
+            try:self.api.call("editMessageCaption",chat_id=archive,message_id=mid,caption=self.archive_caption(item,number))
+            except APIError:ok=False
+        return ok
+
+    def edit_value(self,chat,uid,mode,code,txt):
+        if not self.catalog.editable(code):return self.movie_office(chat,uid,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
+        if mode=="edit_title":
+            if not txt or len(txt)>160:return self.say(chat,"Kino nomini yozing.")
+            field,value="title",txt
+        elif mode=="edit_language":
+            if txt not in LANGUAGES:return self.say(chat,"Tilni tanlang.")
+            field,value="language",LANGUAGES[txt]
+        else:
+            if txt not in GENRES:return self.say(chat,"Janrni tanlang.")
+            field,value="genre",txt
+        self.catalog.edit_field(code,field,value)
+        ok=self.update_archive_captions(code)
+        notice="✅ Saqlandi." if ok else "✅ Saqlandi. Ayrim arxiv yozuvlari yangilanmadi."
+        self.movie_office(chat,uid,notice)
+        return self.edit_detail(chat,uid,code)
+
+    def edit_media(self,chat,uid,value,msg):
+        code,number=value
+        if not self.catalog.editable(code):return self.movie_office(chat,uid,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
+        kind,media=self.video_media(msg)
+        if not media:return self.say(chat,"Video faylini yuboring.")
+        if self.catalog.duplicate(media):return self.say(chat,"Bu video avval yuklangan.")
+        item=self.catalog.get(code)
+        if not item:return self.movie_office(chat,uid,"Kino topilmadi.")
+        if number>1 and number not in [r["number"] for r in self.catalog.episode_rows(code)]:return self.movie_office(chat,uid,"Qism topilmadi.")
+        refs=[(a,m) for a,m,n in self.catalog.archive_refs(code) if n==number]
+        archive,mid=refs[0] if refs else (self.catalog.setting("archive_channel"),0)
+        if not archive:return self.say(chat,"Arxiv sozlanmagan.")
+        caption=self.archive_caption(item,number)
+        try:
+            if mid:
+                self.api.call("editMessageMedia",chat_id=archive,message_id=mid,media={"type":kind,"media":media["file_id"],"caption":caption})
+            else:
+                sent=self.api.call("sendVideo" if kind=="video" else "sendDocument",chat_id=archive,**{kind:media["file_id"]},caption=caption)
+                mid=sent.get("message_id",0)
+                if not mid:raise APIError("Arxiv tasdiqlanmadi")
+        except APIError as exc:
+            self.report_error("Arxiv",exc,code)
+            return self.say(chat,"Arxivdagi fayl almashtirilmadi. Qayta yuboring.")
+        self.catalog.replace_media(code,number,kind,media,archive,mid)
+        self.movie_office(chat,uid,"✅ Fayl almashtirildi. Kod o‘zgarmadi.")
+        return self.edit_detail(chat,uid,code)
 
     def delete_panel(self,chat,uid,page=0,mid=None,notice=""):
         if uid not in self.admins or uid!=chat:return
@@ -862,6 +1070,39 @@ class Bot:
                 action,code,n=episode_match.groups()
                 if action=="ep":return self.show_episode(chat,code,int(n))
                 return self.episode_panel(chat,code,int(n),msg.get("message_id") if action=="eps_page" else None)
+            editing=re.fullmatch(r"edit_list:([0-9]{1,9})|edit_movie:([0-9]{5,8})|edit_field:([0-9]{5,8}):(title|language|genre)|edit_files:([0-9]{5,8}):([0-9]{1,9})|edit_part:([0-9]{5,8}):([0-9]{1,3})",data)
+            studio=re.fullmatch(r"(studio|covers):([a-f0-9-]{36})|style:([a-f0-9-]{36}):([0-4])|cover_pick:([a-f0-9-]{36}):([1-3])",data)
+            if editing or studio:
+                try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"])
+                except APIError:pass
+                if uid not in self.admins or uid!=chat:return
+                mid=msg.get("message_id")
+                if studio:
+                    if not self.auto_trailer:return self.say(chat,"Treyler xizmati sozlanmagan.")
+                    action,job_id,style_id,variant,cover_id,number=studio.groups()
+                    if action=="studio":ok=self.auto_trailer.studio(job_id,chat)
+                    elif action=="covers":ok=self.auto_trailer.cover_choices(job_id,chat)
+                    elif style_id:ok=self.auto_trailer.rework(style_id,chat,int(variant))
+                    else:ok=self.auto_trailer.pick_cover(cover_id,chat,int(number))
+                    if not ok:return self.say(chat,"Amal mavjud emas. Treylerni qayta oching.")
+                    if style_id:
+                        try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=mid,reply_markup={"inline_keyboard":[]})
+                        except APIError:pass
+                    return
+                page,selected,code,field,files,files_page,part_code,part=editing.groups()
+                if page is not None:return self.edit_panel(chat,uid,int(page),mid)
+                if selected:return self.edit_detail(chat,uid,selected,mid)
+                if files:return self.edit_files(chat,uid,files,int(files_page),mid)
+                if part_code:
+                    if not self.catalog.editable(part_code):return self.say(chat,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
+                    self.office_users.add(uid)
+                    return self.prompt(uid,chat,"edit_file",f"{part}-qismning yangi faylini yuboring.",(part_code,int(part)))
+                if not self.catalog.editable(code):return self.say(chat,"Kino Savatda. Jarayonni yakunlang yoki bekor qiling.")
+                self.office_users.add(uid)
+                if field=="title":return self.prompt(uid,chat,"edit_title","Yangi nomni yozing.",code)
+                self.pending[uid]=("edit_"+field,code)
+                rows=[list(LANGUAGES)] if field=="language" else [list(GENRES[:3]),list(GENRES[3:])]
+                return self.say(chat,"Tilni tanlang." if field=="language" else "Janrni tanlang.",reply_markup=keyboard(rows+[["❌ Bekor qilish"]]))
             movie_match=re.fullmatch(r"movies_del:([0-9]{1,9})|movie_del:([0-9]{5,8}):([0-9]{1,9})|movie_ok:([0-9]{5,8}):([a-f0-9]{12})|movie_exit",data)
             if movie_match:
                 try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"])
@@ -998,6 +1239,18 @@ class Bot:
             if txt=="⚙️ Majburiy kanal":
                 sub=self.catalog.setting("subscribe_channel") or "Sozlanmagan"
                 return self.prompt(uid,chat,"channel",f"📢 Kanal: {sub}\n@kanal yoki -100... | https://t.me/+... yuboring.\nO‘chirish: off")
+            if txt=="🛡 Xatolar":
+                self.pending.pop(uid,None)
+                return self.error_panel(chat,uid)
+            if txt=="✏️ Tahrirlash":
+                return self.edit_panel(chat,uid)
+            if mode in ("edit_title","edit_language","edit_genre"):
+                return self.edit_value(chat,uid,mode,value,txt)
+            if mode=="edit_file":
+                return self.edit_media(chat,uid,value,msg)
+            if mode=="edit_list":
+                if txt not in ("🗑 Kino o‘chirish","➕ Qism qo‘shish","📢 Ommaviy xabar"):
+                    return self.say(chat,"Ro‘yxatdan tanlang.")
             if txt=="🗑 Kino o‘chirish":
                 return self.delete_panel(chat,uid)
             if txt=="➕ Qism qo‘shish":
@@ -1124,6 +1377,7 @@ def main():
                 bot.handle(update)
             except Exception as exc:
                 LOG.error("Update %s failed: %s", update.get("update_id"), type(exc).__name__)
+                bot.report_error("Bot",exc)
                 chat_id = update.get("message",{}).get("chat",{}).get("id")
                 if chat_id:
                     try:
