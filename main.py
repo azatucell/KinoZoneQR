@@ -166,7 +166,7 @@ def keyboard(rows):
 
 
 def menu(admin=False):
-    rows=[["1. 🔎 Kino kodi","2. 📸 Instagram","3. 💬 Yordam"]]
+    rows=[["🔎 Kino kodi","📸 Instagram","💬 Yordam"]]
     if admin:
         rows.append(["⚙️ Admin ofis"])
     return keyboard(rows)
