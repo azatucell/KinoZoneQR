@@ -7,9 +7,12 @@ import secrets
 import sqlite3
 import time
 import threading
+import tempfile
+import subprocess
+from pathlib import Path
 import urllib.request
 import urllib.error
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 from contextlib import contextmanager
 
 LOG = logging.getLogger("kinozoneqr")
@@ -17,6 +20,7 @@ CODE = re.compile(r"^[0-9]{5,8}$")
 INSTAGRAM = "https://instagram.com/kinozoneqr"
 BOT_USERNAME = "kinozoneqrbot"
 DEFAULT_ARCHIVE = "-1005973142233"
+TRAILER_LIMIT = 20 * 1024 * 1024
 
 
 class Catalog:
@@ -143,6 +147,37 @@ class Telegram:
     def __init__(self, token):
         self.url = "https://api.telegram.org/bot" + token + "/"
 
+    def download_clip(self,file_id,path):
+        meta=self.call("getFile",file_id=file_id)
+        if meta.get("file_size",0)>TRAILER_LIMIT or not meta.get("file_path"):
+            raise ValueError("Treyler uchun 20 MB gacha video yuboring.")
+        url=self.url.replace("/bot","/file/bot",1)+quote(meta["file_path"],safe="/")
+        with urllib.request.urlopen(url,timeout=45) as response, open(path,"wb") as dest:
+            size=0
+            while True:
+                chunk=response.read(256*1024)
+                if not chunk: break
+                size+=len(chunk)
+                if size>TRAILER_LIMIT:
+                    raise ValueError("Treyler manbasi 20 MB dan katta.")
+                dest.write(chunk)
+        if not size: raise ValueError("Video bo‘sh.")
+
+    def upload_video(self,chat,path,caption):
+        boundary="kinozoneqr"+secrets.token_hex(16)
+        parts=[]
+        for name,value in {"chat_id":str(chat),"caption":caption,"supports_streaming":"true"}.items():
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"trailer.mp4\"\r\nContent-Type: video/mp4\r\n\r\n".encode())
+        data=b"".join(parts)+Path(path).read_bytes()+f"\r\n--{boundary}--\r\n".encode()
+        req=urllib.request.Request(self.url+"sendVideo",data,{"Content-Type":"multipart/form-data; boundary="+boundary})
+        try:
+            with urllib.request.urlopen(req,timeout=90) as response: result=json.load(response)
+        except (ValueError,OSError):
+            raise APIError("Treyler yuborilmadi") from None
+        if not result.get("ok"): raise APIError("Treyler yuborilmadi")
+        return result["result"]
+
     def call(self, method, **params):
         req = urllib.request.Request(self.url + method, json.dumps(params).encode(),
                                      {"Content-Type": "application/json"})
@@ -177,7 +212,7 @@ def admin_menu():
                      ["📸 Post yuklash","📁 Kino arxivi"],
                      ["📊 Statistika","⚙️ Majburiy kanal"],
                      ["📢 Ommaviy xabar","🗑 Kino o‘chirish"],
-                     ["✍️ Murojaatga javob"],
+                     ["🎞 Treyler yasash","✍️ Murojaatga javob"],
                      ["🏠 Bosh menyu"]])
 
 
@@ -192,6 +227,7 @@ class Bot:
         self.pending = {}
         self.office_users=set()
         self.broadcasting = threading.Lock()
+        self.trailer_lock = threading.Lock()
 
     def check_channel(self, uid, chat):
         channel = self.catalog.setting("subscribe_channel")
@@ -261,14 +297,68 @@ class Bot:
     def say(self, chat, text, **params):
         return self.api.call("sendMessage", chat_id=chat, text=text, **params)
 
+    def trailer(self,chat,code,media,start=0):
+        if media.get("file_size",0)>TRAILER_LIMIT:
+            return self.office(chat,chat,"20 MB gacha bo‘lgan ruxsatli video parchasini yuboring.")
+        if not self.trailer_lock.acquire(blocking=False):
+            return self.office(chat,chat,"Boshqa treyler tayyorlanmoqda, biroz kuting.")
+        item=self.catalog.get(code)
+        if not item:
+            self.trailer_lock.release()
+            return self.office(chat,chat,"Kino topilmadi.")
+        caption=post_text(item)
+        def work():
+            try:
+                with tempfile.TemporaryDirectory(prefix="kino_trailer_") as tmp:
+                    source=str(Path(tmp)/"source.mp4")
+                    output=str(Path(tmp)/"trailer.mp4")
+                    self.api.download_clip(media["file_id"],source)
+                    subprocess.run(["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y",
+                        "-ss",str(start),"-i",source,"-t","20","-map","0:v:0","-map","0:a:0?",
+                        "-vf","scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=30,setsar=1",
+                        "-c:v","libx264","-preset","veryfast","-crf","25","-maxrate","1800k","-bufsize","3600k",
+                        "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-b:a","96k","-movflags","+faststart",output],
+                        check=True,timeout=180,capture_output=True)
+                    if not Path(output).exists() or Path(output).stat().st_size<1024 or Path(output).stat().st_size>30*1024*1024:
+                        raise ValueError("Treyler fayli yaroqsiz.")
+                    sent=self.api.upload_video(chat,output,"🎞 Treyler tayyor!\n\n"+caption)
+                    try:
+                        self.api.call("copyMessage",chat_id=self.catalog.setting("archive_channel"),from_chat_id=chat,
+                                      message_id=sent["message_id"],caption="🎞 TREYLER / INSTAGRAM LOYIHASI\n\n"+caption)
+                    except (APIError,KeyError):
+                        self.say(chat,"Treyler tayyor, ammo arxivga nusxa yuborilmadi.")
+            except Exception as exc:
+                LOG.warning("Trailer failed: %s",type(exc).__name__)
+                self.say(chat,"Treyler tayyorlanmadi. Qisqa MP4 video yuboring va boshlanish vaqtini tekshiring.")
+            finally:
+                self.trailer_lock.release()
+        threading.Thread(target=work,daemon=True).start()
+        return self.office(chat,chat,"🎞 Treyler tayyorlanmoqda. Instagramga avtomatik post qilinmaydi.")
+
     def show(self, chat, code):
         item = self.catalog.get(code)
         if not item:
             return self.say(chat, "❌ Kino topilmadi. Kodni tekshirib qayta yuboring.")
         title = f"🎬 {item['title']}\n🔑 Kod: {code}"
         if item["kind"] == "link":
-            self.say(chat, title, reply_markup={"inline_keyboard":[[
-                {"text":"▶️ Tomosha qilish", "url":item["payload"]}]]})
+            url=item["payload"]
+            parsed=urlparse(url)
+            parts=parsed.path.strip("/").split("/")
+            target=None
+            if parsed.hostname in {"t.me","telegram.me"} and len(parts)==3 and parts[0]=="c" and parts[1].isdigit() and parts[2].isdigit():
+                target=("-100"+parts[1],int(parts[2]))
+            elif parsed.hostname in {"t.me","telegram.me"} and len(parts)==2 and re.fullmatch(r"[A-Za-z0-9_]{5,32}",parts[0]) and parts[1].isdigit():
+                target=("@"+parts[0],int(parts[1]))
+            try:
+                if target:
+                    self.api.call("copyMessage",chat_id=chat,from_chat_id=target[0],message_id=target[1],caption=title)
+                elif parsed.path.lower().endswith(".mp4"):
+                    self.api.call("sendVideo",chat_id=chat,video=url,caption=title)
+                else:
+                    self.say(chat,title,reply_markup={"inline_keyboard":[[{"text":"▶️ Tomosha qilish","url":url}]]})
+            except APIError:
+                return self.say(chat,"Faylni yuborib bo‘lmadi. Ruxsatli havola orqali oching.",
+                    reply_markup={"inline_keyboard":[[{"text":"Havolani ochish","url":url}]]})
         else:
             method = "sendVideo" if item["kind"] == "video" else "sendDocument"
             self.api.call(method, chat_id=chat, **{item["kind"]:item["payload"]}, caption=title)
@@ -281,7 +371,7 @@ class Bot:
 
     def home(self, chat, uid, text=None):
         self.office_users.discard(uid)
-        return self.say(chat,text or "🎬 KinoZoneQR\n\nInstagramdagi kino kodini yuboring.",
+        return self.say(chat,text or "🎬 KinoZoneQR — kino olamiga xush kelibsiz!\n\n🍿 Eng sara kino tavsiyalari va tomosha havolalari.\n🔎 Instagramdagi kino kodini yuboring — kerakli kinoni tez toping!\n\n📲 Instagram: @kinozoneqr",
                         reply_markup=menu(uid in self.admins))
 
     def office(self, chat, uid, text=None):
@@ -368,6 +458,7 @@ class Bot:
                 "🗑 Kino o‘chirish":("delete","Kino kodini yuboring."),
                 "📢 Ommaviy xabar":("broadcast","Xabar matnini yuboring. Tasdiqlamaguncha yuborilmaydi."),
                 "📸 Post yuklash":("post_code","Instagram uchun post tayyorlash: kino kodini yuboring."),
+                "🎞 Treyler yasash":("trailer_code","Treyler uchun kino kodini yuboring."),
                 "✍️ Murojaatga javob":("ticket","Arxivdagi murojaat raqamini yuboring."),
             }
             if txt in prompts:
@@ -432,6 +523,19 @@ class Bot:
                     return self.say(chat,str(exc))
                 self.pending.pop(uid,None)
                 return self.office(chat,uid,"✅ Kino saqlandi.\n\n"+post_text(self.catalog.get(code)))
+            if mode=="trailer_code":
+                if not self.catalog.get(txt):
+                    return self.say(chat,"Kino kodi topilmadi.")
+                return self.prompt(uid,chat,"trailer_media","Tarqatish huquqingiz bor 20 MB gacha video parchasini yuboring. 20 soniyalik vertikal treyler tayyorlanadi. Izohga boshlanish sekundini yozishingiz mumkin (masalan 15).",txt)
+            if mode=="trailer_media":
+                media=msg.get("video") or msg.get("document")
+                if not media or (msg.get("document") and not media.get("mime_type","").startswith("video/")):
+                    return self.say(chat,"Video fayl yuboring.")
+                offset=(msg.get("caption") or "0").strip()
+                if not offset.isdigit() or int(offset)>3600:
+                    return self.say(chat,"Izohga boshlanish sekundini raqam bilan yozing yoki bo‘sh qoldiring.")
+                self.pending.pop(uid,None)
+                return self.trailer(chat,value,media,int(offset))
             if mode=="post_code":
                 item=self.catalog.get(txt)
                 if not item:
@@ -542,3 +646,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
