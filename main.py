@@ -897,12 +897,13 @@ class Bot:
                 if not row or row["status"]!="open":return self.ticket_panel(chat,uid,mid=msg.get("message_id"))
                 self.office_users.add(uid)
                 return self.prompt(uid,chat,"reply",f"✍️ #{num} — javob yozing.",num)
-            match=re.fullmatch(r"(approve|reject):([a-f0-9-]{36})",data)
+            match=re.fullmatch(r"(approve|reject|rework):([a-f0-9-]{36})",data)
             ok=False
             if uid in self.admins and uid==chat and match and self.auto_trailer:
-                ok=self.auto_trailer.approval_action(match.group(2),uid,match.group(1)=="approve")
+                action=match.group(1)
+                ok=self.auto_trailer.rework(match.group(2),uid) if action=="rework" else self.auto_trailer.approval_action(match.group(2),uid,action=="approve")
             try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"],
-                text=("✅ Tasdiqlandi" if match and match.group(1)=="approve" else "⏹ Bekor qilindi") if ok else "Bu amal mavjud emas yoki bajarilgan.")
+                text={"approve":"✅ Tasdiqlandi","reject":"⏹ Bekor qilindi","rework":"🔄 Qayta ishlanmoqda"}.get(match.group(1),"") if ok else "Bu amal mavjud emas yoki bajarilgan.")
             except APIError:pass
             if ok:
                 try:self.api.call("editMessageReplyMarkup",chat_id=chat,message_id=msg["message_id"],reply_markup={"inline_keyboard":[]})
