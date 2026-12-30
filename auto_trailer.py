@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import math
+import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,7 +30,7 @@ def probe(path):
     return json.loads(subprocess.check_output(["ffprobe","-v","error","-show_format","-show_streams","-of","json",str(path)],timeout=60))
 
 
-def render(source, output, code, tmp):
+def render(source, output, code, tmp, progress=None):
     """Select six spaced, non-ending excerpts, preserving the supplied picture and audio."""
     info=probe(source)
     duration=float(info["format"]["duration"])
@@ -43,6 +45,7 @@ def render(source, output, code, tmp):
     starts=[max(0,min(duration-length,duration*(0.12+i*0.12))) for i in range(count)]
     segments=[]
     for i,start in enumerate(starts):
+        if progress: progress(i,count)
         part=Path(tmp)/f"part{i}.mp4"
         graph=(" [0:v]scale=720:850:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                "pad=720:1280:(ow-iw)/2:180+(850-ih)/2:color=0x101827,setsar=1,fps=30[v];"
@@ -57,6 +60,7 @@ def render(source, output, code, tmp):
                      "-c:a","aac","-ar","48000","-ac","2","-b:a","96k",str(part)])
         subprocess.run(args,check=True,timeout=180,capture_output=True)
         segments.append(part)
+        if progress: progress(i+1,count)
     manifest=Path(tmp)/"segments.txt"
     manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
@@ -65,16 +69,76 @@ def render(source, output, code, tmp):
         raise ValueError("Treyler hajmi yaroqsiz.")
 
 
-async def download_large(file_id, dest, size):
+def make_cover(source,output,item,tmp):
+    duration=float(probe(source)["format"]["duration"])
+    title=Path(tmp)/"cover_title.txt"
+    label=item["title"]+(f" ({item['year']})" if item["year"] else "")
+    title.write_text("\n".join(textwrap.wrap(label,width=26)[:3]),encoding="utf-8")
+    logo=Path(tmp)/"logo.jpg"
+    if not logo.exists(): logo.write_bytes(base64.b64decode(Path(__file__).with_name("logo.b64").read_text()))
+    graph=("[0:v]scale=720:760:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+           "pad=720:1280:(ow-iw)/2:205+(760-ih)/2:color=0x101827,setsar=1[v];"
+           "[1:v]scale=180:180[l];[v][l]overlay=(W-w)/2:1050,"
+           "drawtext=textfile=cover_title.txt:expansion=none:fontcolor=white:fontsize=40:line_spacing=6:x=(w-tw)/2:y=35,"
+           f"drawtext=fontcolor=white:fontsize=48:text='KINO KODI {item['code']}':x=(w-tw)/2:y=970[out]")
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(max(0,duration*0.22)),"-i",str(source),
+                    "-i",str(logo),"-filter_complex_threads","1","-filter_complex",graph,"-map","[out]","-frames:v","1",
+                    "-threads","1","-q:v","3",str(output)],cwd=tmp,check=True,capture_output=True,timeout=90)
+
+
+CHUNK=1024*1024
+
+
+async def download_large(file_id,dest,size,progress):
     from pyrogram import Client
+    from pyrogram.errors import FloodWait
+    dest=Path(dest)
+    existing=dest.stat().st_size if dest.exists() else 0
+    if size and existing==size: progress(existing,size); return
+    if size and existing>size: raise ValueError("Yuklangan fayl hajmi mos emas")
+    # Only keep complete MTProto chunks; they can safely be resumed.
+    current=existing//CHUNK*CHUNK
+    with open(dest,"ab") as f: f.truncate(current)
+    progress(current,size)
     async with Client("kino-mtproto",api_id=int(os.environ["API_ID"]),api_hash=os.environ["API_HASH"],
-                      bot_token=os.environ["BOT_TOKEN"],in_memory=True,no_updates=True) as app:
-        async def progress(current,total):
-            if shutil.disk_usage(dest.parent).free<180*1024*1024:
-                app.stop_transmission()
-        result=await app.download_media(file_id,file_name=str(dest),progress=progress)
-        if not result or not dest.is_file() or (size and dest.stat().st_size!=size):
-            raise ValueError("Kino fayli to‘liq yuklanmadi.")
+                      bot_token=os.environ["BOT_TOKEN"],in_memory=True,no_updates=True,max_concurrent_transmissions=4) as app:
+        if not size:
+            async for chunk in app.stream_media(file_id,offset=current//CHUNK):
+                if shutil.disk_usage(dest.parent).free<180*CHUNK: raise OSError("Disk full")
+                with open(dest,"ab") as f:f.write(chunk)
+                current+=len(chunk);progress(current,0)
+            if not current: raise ValueError("Fayl bo‘sh")
+            return
+        async def block(offset,limit):
+            chunks=[]
+            async for chunk in app.stream_media(file_id,offset=offset,limit=limit): chunks.append(chunk)
+            data=b"".join(chunks)
+            expected=min(size-offset*CHUNK,limit*CHUNK)
+            if len(data)!=expected: raise OSError("Incomplete download block")
+            return data
+        parallel=4
+        while current<size:
+            if shutil.disk_usage(dest.parent).free<size-current+180*CHUNK: raise OSError("Disk full")
+            ranges=[];offset=current//CHUNK
+            for _ in range(parallel):
+                left=math.ceil(size/CHUNK)-offset
+                if left<=0: break
+                number=min(12,left);ranges.append((offset,number));offset+=number
+            try:
+                blocks=await asyncio.gather(*(block(o,n) for o,n in ranges),return_exceptions=True)
+                error=next((x for x in blocks if isinstance(x,BaseException)),None)
+                if error: raise error
+            except FloodWait as exc:
+                parallel=1; await asyncio.sleep(min(exc.value,120));continue
+            except Exception:
+                if parallel==1: raise
+                parallel=1;continue
+            with open(dest,"ab") as f:
+                for data in blocks:
+                    f.write(data);current+=len(data);progress(current,size)
+                f.flush()
+            if current>size: raise ValueError("Video hajmi mos emas")
+    if dest.stat().st_size!=size: raise ValueError("Kino to‘liq yuklanmadi")
 
 
 def upload_api(path, data=None, headers=None):
@@ -83,15 +147,61 @@ def upload_api(path, data=None, headers=None):
         return json.load(resp)
 
 
-def submit(path, caption, request_id):
+def submit(path, caption, request_id, cover=None):
     boundary="kino"+uuid.uuid4().hex
     values={"user":"default","platform[]":"instagram","title":caption,"instagram_description":caption,
             "media_type":"REELS","share_to_feed":"true","async_upload":"true","request_id":request_id}
     parts=[f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k,v in values.items()]
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="video"; filename="trailer.mp4"\r\nContent-Type: video/mp4\r\n\r\n'.encode())
     parts.append(path.read_bytes())
+    if cover:
+        parts.append(f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="cover_image"; filename="cover.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode())
+        parts.append(Path(cover).read_bytes())
     parts.append(f"\r\n--{boundary}--\r\n".encode())
     return upload_api("/api/upload",b"".join(parts),{"Content-Type":"multipart/form-data; boundary="+boundary,"X-Request-Id":request_id})
+
+
+def minutes(seconds):
+    if seconds is None: return "hisoblanmoqda"
+    if seconds<60: return f"{max(0,int(seconds))} soniya"
+    return f"{math.ceil(seconds/60)} daqiqa"
+
+
+class Progress:
+    def __init__(self,worker,job):
+        self.worker=worker;self.job=job;self.message_id=job["progress_message"] or 0
+        self.stage="";self.start=time.monotonic();self.last=0;self.base=0;self.last_text=""
+    def set(self,stage,current=0,total=0,force=False,estimated=None):
+        now=time.monotonic()
+        changed=stage!=self.stage
+        if changed:
+            self.stage=stage;self.start=now;self.base=current;self.last=0
+        elapsed=now-self.start
+        if not (force or changed or (total and current>=total)) and now-self.last<10:return
+        pct=min(100,int(current*100/total)) if total else None
+        rate=(current-self.base)/elapsed if elapsed>2 and current>self.base else 0
+        eta=(total-current)/rate if total and rate else (0 if total and current>=total else estimated)
+        bar=("█"*(pct//10)+"░"*(10-pct//10))+f" {pct}%" if pct is not None else "⏳ Foiz: hisoblanmoqda"
+        msg=f"🎬 Kino kodi: {self.job['code']}\n{stage}\n{bar}\n⏱ O‘tgan: {minutes(elapsed)}\n⌛ Qolgan: {minutes(eta)}"
+        if stage=="📥 Kino yuklanmoqda" and total:
+            msg+=f"\n📦 {current/CHUNK:.0f} / {total/CHUNK:.0f} MB"
+            if rate: msg+=f" • {rate/CHUNK:.1f} MB/s"
+        self.send(msg)
+        self.last=now
+    def send(self,text,markup=None):
+        if text==self.last_text:return
+        try:
+            if self.message_id:
+                self.worker.bot.api.call("editMessageText",chat_id=self.job["chat"],message_id=self.message_id,text=text,**({"reply_markup":markup} if markup else {}))
+            else:
+                result=self.worker.bot.say(self.job["chat"],text,**({"reply_markup":markup} if markup else {}))
+                self.message_id=result.get("message_id",0)
+                if self.message_id:
+                    with self.worker.catalog.db() as db:
+                        db.execute("UPDATE trailer_jobs SET progress_message=? WHERE id=?",(self.message_id,self.job["id"]))
+            self.last_text=text
+        except Exception:LOG.warning("Progress notification unavailable")
+    def finish(self,text,markup=None):self.send(text,markup)
 
 
 class AutoTrailer:
@@ -105,7 +215,7 @@ class AutoTrailer:
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
             columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
-            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0")):
+            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
             db.execute("UPDATE trailer_jobs SET state='queued' WHERE state='rendering'")
 
@@ -128,10 +238,31 @@ class AutoTrailer:
         return True
 
     def archive_metadata(self,job,item):
-        if job["archive_chat"] and job["archive_message"]:
-            try: self.bot.api.call("editMessageCaption",chat_id=job["archive_chat"],message_id=job["archive_message"],
-                                  caption="🎬 KINO ARXIVI\n"+self.caption(item))
-            except Exception: LOG.warning("Archive metadata update failed")
+        archive=job["archive_chat"] or self.catalog.setting("archive_channel")
+        if not archive:return
+        caption="🎬 KINO ARXIVI\n"+self.caption(item)
+        try:
+            if job["archive_message"]:
+                self.bot.api.call("editMessageCaption",chat_id=archive,message_id=job["archive_message"],caption=caption)
+            else:
+                method="sendVideo" if item["kind"]=="video" else "sendDocument"
+                sent=self.bot.api.call(method,chat_id=archive,caption=caption,**{item["kind"]:item["payload"]})
+                with self.catalog.db() as db:
+                    db.execute("UPDATE trailer_jobs SET archive_chat=?,archive_message=? WHERE id=?",(str(archive),sent["message_id"],job["id"]))
+        except Exception:
+            LOG.warning("Movie archive unavailable")
+            self.notify(job,f"⚠️ Kino {job['code']}: arxivga saqlashda xato.")
+
+    def archive_trailer(self,job,item,output):
+        archive=job["archive_chat"] or self.catalog.setting("archive_channel")
+        if not archive or job["trailer_archive_message"]:return
+        try:
+            sent=self.bot.api.upload_video(archive,output,"🎞 TREYLER ARXIVI\n"+self.caption(item))
+            with self.catalog.db() as db:
+                db.execute("UPDATE trailer_jobs SET trailer_archive_message=? WHERE id=?",(sent["message_id"],job["id"]))
+        except Exception:
+            LOG.warning("Trailer archive unavailable")
+            self.notify(job,f"⚠️ Kino {job['code']}: treyler arxiviga yuborilmadi.")
 
     def mark(self,job,state,detail=""):
         with self.catalog.db() as db:
@@ -149,10 +280,12 @@ class AutoTrailer:
             url=ig.get("post_url") or ig.get("url") or ""
             if not url.startswith(("https://www.instagram.com/","https://instagram.com/")): url=""
             self.mark(job,"published",url)
+            Progress(self,job).finish(f"✅ Instagram Reels joylandi! 100%\n🎬 Kino kodi: {job['code']}\n"+(url or "https://instagram.com/kinozoneqr"))
             self.notify(job,f"✅ Instagram Reels joylandi!\n🎬 Kino kodi: {job['code']}\n"+(url or "https://instagram.com/kinozoneqr"))
             return True
         if status in {"completed","failed","retryable","rejected","withdrawn","expired","draft","pending_approval"} or (isinstance(results,dict) and ig.get("success") is False):
             self.mark(job,"failed",str(status or "instagram_failed"))
+            Progress(self,job).finish(f"⚠️ Kino {job['code']}: Instagram joylashni tasdiqlamadi.")
             self.notify(job,f"⚠️ Kino {job['code']}: Instagram joylashni tasdiqlamadi. Avtomatik takrorlanmaydi.")
             return True
         return False
@@ -162,6 +295,9 @@ class AutoTrailer:
             data=upload_api("/api/uploadposts/status?"+urllib.parse.urlencode({"request_id":job["id"]}))
             if self.result(job,data): return
         except Exception: pass
+        # The platform does not expose a reliable percentage while processing.
+        elapsed=max(0,time.time()-job["updated"])
+        Progress(self,job).finish(f"🎬 Kino kodi: {job['code']}\n📲 Instagram tasdiqlashi kutilmoqda\n⏱ O‘tgan: {minutes(elapsed)}\n⌛ Qolgan: Instagramga bog‘liq")
         # Never submit again when the server may have accepted an earlier request.
         if time.time()-job["updated"]>7200:
             self.mark(job,"unknown")
@@ -170,60 +306,71 @@ class AutoTrailer:
     def process(self,job):
         item=self.catalog.get(job["code"])
         if not item or item["payload"]!=job["file_id"]:
-            self.mark(job,"cancelled"); return
+            self.mark(job,"cancelled");return
         self.mark(job,"rendering")
+        status=Progress(self,job)
         if not configured():
-            self.mark(job,"failed"); self.notify(job,"⚠️ Instagram kalitlari sozlanmagan."); return
+            self.mark(job,"failed");status.finish("⚠️ Instagram kalitlari sozlanmagan.");return
+        cache=Path(self.catalog.path).resolve().parent/"kino-cache";cache.mkdir(exist_ok=True)
+        source=cache/(job["id"]+".mp4")
+        size=job["file_size"]
         with self.bot.trailer_lock:
-            with tempfile.TemporaryDirectory(prefix="kino-auto-",dir=Path(self.catalog.path).resolve().parent) as work:
-                tmp=Path(work)
-                source=tmp/"source.mp4"; output=tmp/"trailer.mp4"
-                size=job["file_size"]
+            with tempfile.TemporaryDirectory(prefix="kino-auto-",dir=cache.parent) as work:
+                tmp=Path(work);output=tmp/"trailer.mp4";cover=tmp/"cover.jpg"
                 try:
-                    if size and shutil.disk_usage(tmp).free<size+250*1024*1024:
-                        raise ValueError("Diskda yetarli joy yo‘q")
-                    if size and size<=20*1024*1024:
-                        self.bot.api.download_clip(job["file_id"],str(source))
+                    existing=source.stat().st_size if source.exists() else 0
+                    if size and shutil.disk_usage(cache).free<max(0,size-existing)+250*CHUNK:raise OSError("Disk full")
+                    if size and existing==size:status.set("📥 Kino yuklandi",size,size,True)
+                    elif size and size<=20*CHUNK:
+                        status.set("📥 Kino yuklanmoqda",0,size,True)
+                        self.bot.api.download_clip(job["file_id"],str(source),lambda n,t:status.set("📥 Kino yuklanmoqda",n,t))
                     else:
-                        asyncio.run(asyncio.wait_for(download_large(job["file_id"],source,size),timeout=3600))
+                        asyncio.run(asyncio.wait_for(download_large(job["file_id"],source,size,lambda n,t:status.set("📥 Kino yuklanmoqda",n,t)),timeout=14400))
+                    status.set("🔎 Kino nomi va janri aniqlanmoqda",0,1,True,180)
                     if item["metadata_state"]=="pending":
                         found=identify(source,probe(source),job["filename"],job["hint"],tmp,self.catalog.path)
                         if not found or not found["genre"]:
-                            if found:
-                                self.catalog.update_metadata(job["code"],found["title"],found["year"],"","pending",found["source"])
+                            if found:self.catalog.update_metadata(job["code"],found["title"],found["year"],"","pending",found["source"])
                             self.mark(job,"await_metadata")
                             known=(f"\nTopilgan nom: {found['title']} ({found['year']})" if found else "")
-                            try:
-                                self.bot.say(job["chat"],f"⚠️ Kino {job['code']}: nomi yoki janri ishonchli aniqlanmadi."+known+"\nInstagramga hali joylanmadi.",
-                                    reply_markup={"inline_keyboard":[[{"text":"✏️ Kino ma’lumotini kiritish","url":f"https://t.me/kinozoneqrbot?start=film_{job['code']}"}]]})
-                            except Exception: LOG.warning("Metadata correction notification failed")
+                            # Keep the downloaded film so correction need not download it again.
+                            status.finish(f"⚠️ Kino {job['code']}: nomi yoki janri ishonchli aniqlanmadi."+known+"\nInstagramga hali joylanmadi.",{"inline_keyboard":[[{"text":"✏️ Kino ma’lumotini kiritish","url":f"https://t.me/kinozoneqrbot?start=film_{job['code']}"}]]})
                             return
                         self.catalog.update_metadata(job["code"],found["title"],found["year"],found["genre"],"verified",found["source"])
-                        item=self.catalog.get(job["code"])
-                        self.notify(job,"✅ Kino aniqlandi!\n"+self.caption(item))
-                    else:
-                        item=self.catalog.get(job["code"])
+                    item=self.catalog.get(job["code"])
                     if not item:
-                        self.mark(job,"cancelled"); return
+                        self.mark(job,"cancelled");source.unlink(missing_ok=True);return
+                    status.set("🔎 Kino nomi va janri aniqlandi",1,1,True)
                     self.archive_metadata(job,item)
-                    render(source,output,job["code"],tmp)
+                    render(source,output,job["code"],tmp,lambda n,t:status.set("🎞 Treyler tayyorlanmoqda",n,t))
+                    status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
+                    make_cover(source,cover,item,tmp)
+                    status.set("🖼 Muqova tayyor",1,1,True)
+                    status.set("📁 Treyler arxivga saqlanmoqda",0,1,True,30)
+                    self.archive_trailer(job,item,output)
+                    status.set("📁 Treyler tayyor",1,1,True)
+                    source.unlink(missing_ok=True)
                 except Exception as exc:
                     self.mark(job,"failed",type(exc).__name__)
                     LOG.warning("Movie trailer preparation failed: %s",type(exc).__name__)
-                    self.notify(job,f"⚠️ Kino {job['code']}: treyler tayyorlanmadi. Fayl yoki server diskini tekshiring.")
+                    status.finish(f"⚠️ Kino {job['code']}: treyler tayyorlanmadi. Fayl yoki server diskini tekshiring.")
+                    source.unlink(missing_ok=True)
                     return
                 if not self.catalog.get(job["code"]):
-                    self.mark(job,"cancelled"); return
+                    self.mark(job,"cancelled");return
                 self.mark(job,"posting")
+                status.set("📲 Instagramga yuborilmoqda",0,0,True)
                 try:
-                    data=submit(output,self.caption(item),job["id"])
-                    self.result(job,data)
+                    data=submit(output,self.caption(item),job["id"],cover)
+                    with self.catalog.db() as db:
+                        fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
+                    self.result(fresh,data)
                 except urllib.error.HTTPError as exc:
                     if exc.code in (400,401,403,413,422,429):
                         self.mark(job,"failed",str(exc.code))
-                        self.notify(job,f"⚠️ Kino {job['code']}: Instagram joylanmadi (API {exc.code}). Limit yoki sozlamalarni tekshiring.")
-                    else: LOG.warning("Upload response uncertain; checking status")
-                except Exception: LOG.warning("Upload response uncertain; checking status")
+                        status.finish(f"⚠️ Kino {job['code']}: Instagram joylanmadi (API {exc.code}). Limit yoki sozlamalarni tekshiring.")
+                    else:LOG.warning("Upload response uncertain; checking status")
+                except Exception:LOG.warning("Upload response uncertain; checking status")
 
     def loop(self):
         LOG.info("Automatic Instagram trailer worker started")
