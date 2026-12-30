@@ -70,6 +70,13 @@ class KinoTests(unittest.TestCase):
         self.message(1,"📸 Post yuklash"); self.message(1,code)
         self.message(1,photo=[{"file_id":"p"}])
         self.assertTrue(any(m=="copyMessage" and "INSTAGRAM POST LOYIHASI" in p.get("caption","") for m,p in self.api.calls))
+        code2=self.db.add("Archive film","link","https://t.me/c/5973142233/42")
+        self.message(2,code2)
+        self.assertEqual(self.api.calls[-1][0],"copyMessage")
+        self.assertEqual(self.api.calls[-1][1]["from_chat_id"],"-1005973142233")
+        self.message(1,"🎞 Treyler yasash")
+        self.message(1,code)
+        self.assertEqual(self.bot.pending[1][0],"trailer_media")
 
     def test_broadcast_and_deletion_confirmation(self):
         self.message(1,"⚙️ Admin ofis")
