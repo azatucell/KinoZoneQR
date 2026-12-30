@@ -416,7 +416,7 @@ class Bot:
 
     def home(self, chat, uid, text=None):
         self.office_users.discard(uid)
-        return self.say(chat,text or "🎬 KinoZoneQR\nKino kodini yuboring.",
+        return self.say(chat,text or "🎬 KinoZoneQR — kino olamiga xush kelibsiz!\n\n🍿 Eng sara kino tavsiyalari va tomosha havolalari.\n🔎 Instagramdagi kino kodini yuboring — kerakli kinoni tez toping!\n\n📲 Instagram: @kinozoneqr",
                         reply_markup=menu(uid in self.admins))
 
     def office(self, chat, uid, text=None):
