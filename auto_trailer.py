@@ -60,21 +60,55 @@ def font_option():
     return "font=Sans Bold:"
 
 
+def frame_layout(info):
+    """Fit display aspect ratio (including rotation/SAR), never crop or stretch."""
+    stream=next(x for x in info["streams"] if x.get("codec_type")=="video")
+    w,h=int(stream["width"]),int(stream["height"])
+    if min(w,h)<=0:raise ValueError("Video o‘lchami noto‘g‘ri")
+    try:
+        n,d=map(int,(stream.get("sample_aspect_ratio") or "1:1").split(":"))
+        sar=n/d if n>0 and d>0 else 1
+    except (ValueError,ZeroDivisionError):sar=1
+    w*=sar
+    rotation=next((side["rotation"] for side in stream.get("side_data_list",[]) if "rotation" in side),stream.get("tags",{}).get("rotate",0))
+    try:
+        if round(float(rotation)/90)%2:w,h=h,w
+    except (ValueError,TypeError):pass
+    scale=min(1080/w,1920/h)
+    width=max(2,min(1080,round(w*scale/2)*2))
+    height=max(2,min(1920,round(h*scale/2)*2))
+    top=(1920-height)//2
+    # Keep labels clear of the top/bottom Instagram interface. Place outside
+    # the image when space permits, otherwise use small translucent labels.
+    code_y=max(190,min(550,top-90))
+    handle_y=min(1320,top+height+38)
+    return width,height,top,code_y,handle_y
+
+
 def write_brand_text(tmp,code,item=None):
     (Path(tmp)/"brand_code.txt").write_text(f"Kino kodi: {code}",encoding="utf-8")
     (Path(tmp)/"brand_handle.txt").write_text("@KinoZoneQr",encoding="utf-8")
-    hook=genre_style(item)[0] if item is not None else "Davomi Telegramda!"
-    (Path(tmp)/"brand_hook.txt").write_text(hook,encoding="utf-8")
+    (Path(tmp)/"brand_hook.txt").write_text("To‘liq kino: @kinozoneqrbot",encoding="utf-8")
 
 
-def branded_filter():
-    font=font_option()
-    # Safe centered typography; keep the original picture uncut on a black 9:16 canvas.
-    return ("scale=1080:920:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-            "pad=1080:1920:(ow-iw)/2:370+(920-ih)/2:color=black,setsar=1,fps=30,"
-            f"drawtext={font}textfile=brand_code.txt:expansion=none:fontcolor=white:fontsize=72:x=(w-tw)/2:y=315,"
-            f"drawtext={font}textfile=brand_handle.txt:expansion=none:fontcolor=white:fontsize=49:x=(w-tw)/2:y=1306,"
-            f"drawtext={font}textfile=brand_hook.txt:expansion=none:fontcolor=white:fontsize=37:x=(w-tw)/2:y=1372")
+def picture_filter(info):
+    width,height,top,_,_=frame_layout(info)
+    return (f"scale={width}:{height}:flags=lanczos,setsar=1,"
+            f"pad=1080:1920:(ow-iw)/2:{top}:color=black")
+
+
+def brand_label(filename,size,y,spacing=0):
+    return (f"drawtext={font_option()}textfile={filename}:expansion=none:fontcolor=white:"
+            f"fontsize={size}:line_spacing={spacing}:x=(w-tw)/2:y={y}:"
+            "box=1:boxcolor=black@0.72:boxborderw=12")
+
+
+def branded_filter(info):
+    _,_,_,code_y,handle_y=frame_layout(info)
+    return ",".join([picture_filter(info),"fps=30",
+                     brand_label("brand_code.txt",54,code_y),
+                     brand_label("brand_handle.txt",45,handle_y),
+                     brand_label("brand_hook.txt",34,handle_y+68)])
 
 
 def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,length=None):
@@ -90,8 +124,8 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
     if start is not None:args.extend(["-ss",str(start)])
     args.extend(["-i",str(source)])
     if length is not None:args.extend(["-t",str(duration)])
-    args.extend(["-filter_threads","1","-vf",branded_filter(),"-map","0:v:0","-map","0:a:0?",
-          "-c:v","libx264","-preset","veryfast","-crf","19","-maxrate","6500k","-bufsize","13000k",
+    args.extend(["-filter_threads","1","-vf",branded_filter(info),"-map","0:v:0","-map","0:a:0?",
+          "-c:v","libx264","-preset","veryfast","-crf","19","-maxrate","10000k","-bufsize","20000k",
           "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","192k",
           "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)])
     with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,cwd=tmp) as proc:
@@ -177,16 +211,18 @@ def best_cover_time(source,duration,cover_times=None):
 
 def make_cover(source,output,item,tmp,cover_times=None):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
-    duration=float(probe(source)["format"]["duration"])
+    info=probe(source);duration=float(info["format"]["duration"])
     write_brand_text(tmp,item["code"],item)
     title=item["title"]
-    (tmp/"cover_title.txt").write_text("\n".join(textwrap.wrap(title,width=25)[:3]),encoding="utf-8")
-    font=font_option()
-    graph=("scale=1080:760:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-           "pad=1080:1920:(ow-iw)/2:480+(760-ih)/2:color=black,setsar=1,"
-           f"drawtext={font}textfile=cover_title.txt:expansion=none:fontcolor=white:fontsize=59:line_spacing=8:x=(w-tw)/2:y=270,"
-           f"drawtext={font}textfile=brand_code.txt:expansion=none:fontcolor=white:fontsize=64:x=(w-tw)/2:y=1268,"
-           f"drawtext={font}textfile=brand_handle.txt:expansion=none:fontcolor=white:fontsize=45:x=(w-tw)/2:y=1355")
+    lines=textwrap.wrap(title,width=22)
+    if len(lines)>3:lines=lines[:3];lines[-1]=lines[-1][:21]+"…"
+    (tmp/"cover_title.txt").write_text("\n".join(lines),encoding="utf-8")
+    _,_,top,_,_=frame_layout(info)
+    title_y=max(230,min(400,top-185))
+    graph=",".join([picture_filter(info),
+                   brand_label("cover_title.txt",46,title_y,8),
+                   brand_label("brand_code.txt",54,1230),
+                   brand_label("brand_handle.txt",40,1318)])
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(best_cover_time(source,duration,cover_times)),"-i",str(source),
                     "-filter_threads","1","-vf",graph,"-map","0:v:0","-frames:v","1","-threads","1","-q:v","2",str(output)],
                     cwd=tmp,check=True,capture_output=True,timeout=90)
