@@ -1,5 +1,6 @@
 """KinoZoneQR — lightweight Telegram Bot API polling, Python 3.11+."""
 import os
+import base64
 import json
 import logging
 import re
@@ -21,6 +22,12 @@ CODE = re.compile(r"^[0-9]{5,8}$")
 INSTAGRAM = "https://instagram.com/kinozoneqr"
 BOT_USERNAME = "kinozoneqrbot"
 DEFAULT_ARCHIVE = "-1005973142233"
+WELCOME_TEXT = ("🎬 KinoZoneQR — kino olamiga xush kelibsiz!\n\n"
+                "🍿 Eng sara kino tavsiyalari va tomosha havolalari.\n"
+                "🔎 Instagramdagi kino kodini yuboring — kerakli kinoni tez toping!\n\n"
+                "📲 Instagram: @kinozoneqr")
+WELCOME_CAPTION = WELCOME_TEXT+"\n\n✨ Har bir kino — yangi hikoya. Maroqli tomosha!"
+WELCOME_ASSET = Path(__file__).resolve().with_name("welcome_animation.b64")
 TRAILER_LIMIT = 20 * 1024 * 1024
 LANGUAGES = {"🇺🇿 O‘zbekcha":"uz","🇷🇺 Русский":"ru","🇰🇿 Қазақша":"kk"}
 LANGUAGE_LABELS = {v:k for k,v in LANGUAGES.items()}
@@ -290,6 +297,21 @@ class Telegram:
         except (ValueError,OSError):
             raise APIError("Treyler yuborilmadi") from None
         if not result.get("ok"): raise APIError("Treyler yuborilmadi")
+        return result["result"]
+
+    def upload_animation(self,chat,caption,markup):
+        payload=base64.b64decode(WELCOME_ASSET.read_text(encoding="ascii").strip(),validate=True)
+        boundary="kinozoneqr"+secrets.token_hex(16)
+        parts=[]
+        for name,value in {"chat_id":str(chat),"caption":caption,"reply_markup":json.dumps(markup,ensure_ascii=False)}.items():
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"animation\"; filename=\"kinozoneqr.mp4\"\r\nContent-Type: video/mp4\r\n\r\n".encode())
+        data=b"".join(parts)+payload+f"\r\n--{boundary}--\r\n".encode()
+        req=urllib.request.Request(self.url+"sendAnimation",data,{"Content-Type":"multipart/form-data; boundary="+boundary})
+        try:
+            with urllib.request.urlopen(req,timeout=45) as res:result=json.load(res)
+        except (ValueError,OSError):raise APIError("Animatsiya yuborilmadi") from None
+        if not result.get("ok"):raise APIError("Animatsiya yuborilmadi")
         return result["result"]
 
     def call(self, method, **params):
@@ -596,8 +618,24 @@ class Bot:
 
     def home(self, chat, uid, text=None):
         self.office_users.discard(uid)
-        return self.say(chat,text or "🎬 KinoZoneQR — kino olamiga xush kelibsiz!\n\n🍿 Eng sara kino tavsiyalari va tomosha havolalari.\n🔎 Instagramdagi kino kodini yuboring — kerakli kinoni tez toping!\n\n📲 Instagram: @kinozoneqr",
-                        reply_markup=menu(uid in self.admins))
+        return self.say(chat,text or WELCOME_TEXT,reply_markup=menu(uid in self.admins))
+
+    def welcome(self,chat,uid):
+        self.office_users.discard(uid)
+        markup=menu(uid in self.admins)
+        cached=self.catalog.setting("welcome_animation_file_id")
+        if cached:
+            try:return self.api.call("sendAnimation",chat_id=chat,animation=cached,
+                                     caption=WELCOME_CAPTION,reply_markup=markup)
+            except APIError:pass
+        try:
+            result=self.api.upload_animation(chat,WELCOME_CAPTION,markup)
+            fid=(result.get("animation") or {}).get("file_id")
+            if fid:self.catalog.set_setting("welcome_animation_file_id",fid)
+            return result
+        except (APIError,OSError,ValueError):
+            LOG.warning("Welcome animation unavailable")
+            return self.home(chat,uid,WELCOME_CAPTION)
 
     def office(self, chat, uid, text=None):
         if uid not in self.admins:
@@ -908,7 +946,7 @@ class Bot:
                 if not self.check_channel(uid,chat):
                     return
                 return self.show(chat,arg)
-            return self.home(chat,uid)
+            return self.welcome(chat,uid)
         if txt.startswith("/"):
             return self.home(chat,uid,"Faqat /start buyrug‘i mavjud.")
         if txt=="⚙️ Admin ofis" and admin:
