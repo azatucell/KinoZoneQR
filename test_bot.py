@@ -1,81 +1,77 @@
 import tempfile
 import unittest
 from pathlib import Path
-from main import Bot, Catalog
-
+from main import Bot, Catalog, DEFAULT_ARCHIVE
 
 class FakeAPI:
-    def __init__(self):
-        self.calls = []
+    def __init__(self): self.calls=[]
     def call(self, method, **params):
         self.calls.append((method, params))
-        if method == "getMe": return {"id":99}
-        if method == "getChat": return {"id":-1001234567890,"type":"channel"}
-        if method == "getChatMember": return {"status":"administrator" if params["user_id"]==99 else "left","can_post_messages":True}
+        if method=="getMe": return {"id":99}
+        if method=="getChat": return {"id":-1005973142233,"type":"channel"}
+        if method=="getChatMember": return {"status":"administrator" if params["user_id"]==99 else "left","can_post_messages":True}
         return {}
-
 
 class KinoTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.db = Catalog(str(Path(self.temp.name) / "test.db"))
-        self.api = FakeAPI()
-        self.bot = Bot(self.api, self.db, {1})
+        self.db=Catalog(str(Path(self.temp.name)/"test.db"))
+        self.db.set_setting("archive_channel",DEFAULT_ARCHIVE)
+        self.api=FakeAPI(); self.bot=Bot(self.api,self.db,{1})
 
-    def message(self, uid, text=None, **fields):
-        self.bot.handle({"message":{"from":{"id":uid},"chat":{"id":uid,"type":"private"},
-                                   "text":text, **fields}})
+    def message(self,uid,text=None,**fields):
+        self.bot.handle({"message":{"from":{"id":uid},"chat":{"id":uid,"type":"private"},"message_id":12,"text":text,**fields}})
 
-    def test_auto_code_and_persistence(self):
-        code = self.db.add("Test", "video", "file123")
-        self.assertRegex(code, r"^[0-9]{5}$")
-        self.assertEqual(Catalog(self.db.path).get(code)["title"], "Test")
-        with self.assertRaises(ValueError):
-            self.db.add("Duplicate","video","f",code)
-
-    def test_admin_auth(self):
-        self.message(2, "/addlink Secret | https://example.org/")
-        self.assertEqual(self.db.stats()[1], 0)
-        self.assertIn("Ruxsat", self.api.calls[-1][1]["text"])
-        self.message(1,"/admin")
-        self.assertIn("keyboard",self.api.calls[-1][1]["reply_markup"])
-        self.message(1,"/channel @testchannel")
+    def test_roles_and_only_start(self):
+        self.message(1,"/start")
+        self.assertIn("📸 Post yuklash",str(self.api.calls[-1]))
         self.message(2,"/start")
-        self.assertIn("obuna",self.api.calls[-1][1]["text"])
-        self.message(1,"/channel off")
-        self.message(1,"/broadcast Test preview")
-        self.assertIn("/confirm",self.api.calls[-1][1]["text"])
-        self.message(1,"/cancel")
-        self.assertNotIn(1,self.bot.pending)
+        self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
+        self.message(2,"/admin")
+        self.assertIn("Faqat /start",str(self.api.calls[-1]))
+        self.message(1,"⚙️ Majburiy kanal")
+        self.message(1,"@testchannel")
+        self.message(2,"12345")
+        self.assertIn("obuna",str(self.api.calls[-1]))
 
-    def test_admin_video_and_deep_link(self):
-        self.message(1,"/archive -1001234567890")
-        self.message(1, video={"file_id":"v"}, caption="Original film",message_id=12)
-        self.assertTrue(any(method=="copyMessage" for method,_ in self.api.calls))
-        code = self.db.latest()[0]["code"]
-        self.message(2, "/start " + code)
-        self.assertEqual(self.api.calls[-1][0], "sendVideo")
-        self.assertEqual(self.api.calls[-1][1]["video"], "v")
-        self.assertEqual(self.db.stats(), (2,1,1))
+    def test_archive_and_movie_code(self):
+        self.message(1,"➕ Kino qo‘shish")
+        self.message(1,video={"file_id":"v"},caption="Original")
+        code=self.db.latest()[0]["code"]
+        self.assertTrue(any(m=="copyMessage" for m,_ in self.api.calls))
+        self.message(2,"/start "+code)
+        self.assertEqual(self.api.calls[-1][0],"sendVideo")
+        self.assertEqual(self.db.get(code)["views"],1)
 
-    def test_link_validation_search_and_post(self):
-        self.message(1, "/addlink Movie | http://bad.example")
-        self.assertEqual(self.db.stats()[1], 0)
-        self.message(1, "/addlink Movie | https://example.org/watch")
-        code = self.db.search("movie")[0]["code"]
-        self.assertIn("?start="+code,self.api.calls[-1][1]["text"])
-        self.message(2, code)
-        self.assertEqual(self.api.calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["url"],
-                         "https://example.org/watch")
+    def test_support_and_reply_permissions(self):
+        self.message(2,"💬 Yordam")
+        self.message(2,"Salom")
+        messages=[p for m,p in self.api.calls if m=="sendMessage" and str(p["chat_id"])==DEFAULT_ARCHIVE]
+        self.assertIn("🆘 YORDAM",messages[-1]["text"])
+        self.assertIn("reply_1",str(messages[-1]))
+        self.message(2,"/start reply_1")
+        self.assertNotIn(2,self.bot.pending)
+        self.message(1,"/start reply_1")
+        self.message(1,"Javob")
+        self.assertEqual(self.db.ticket(1)["status"],"answered")
+        self.assertTrue(any(p.get("chat_id")==2 and "Javob" in p.get("text","") for _,p in self.api.calls))
 
-    def test_delete_and_missing(self):
-        code = self.db.add("Film","video","f")
-        self.message(1, "/delete "+code)
-        self.message(2, code)
-        self.assertIn("topilmadi",self.api.calls[-1][1]["text"])
-        self.assertEqual(self.db.stats()[1],0)
+    def test_post_draft_and_link(self):
+        self.message(1,"🔗 Havola qo‘shish")
+        self.message(1,"Film | https://example.org/")
+        code=self.db.latest()[0]["code"]
+        self.message(1,"📸 Post yuklash"); self.message(1,code)
+        self.message(1,photo=[{"file_id":"p"}])
+        self.assertTrue(any(m=="copyMessage" and "INSTAGRAM POST LOYIHASI" in p.get("caption","") for m,p in self.api.calls))
 
+    def test_broadcast_and_deletion_confirmation(self):
+        code=self.db.add("Film","video","f")
+        self.message(1,"📢 Ommaviy xabar"); self.message(1,"Test")
+        self.assertEqual(self.bot.pending[1][0],"broadcast_confirm")
+        self.message(1,"❌ Bekor qilish")
+        self.message(1,"🗑 Kino o‘chirish"); self.message(1,code)
+        self.assertIsNotNone(self.db.get(code))
+        self.message(1,"✅ Tasdiqlash"); self.assertIsNone(self.db.get(code))
 
-if __name__ == "__main__":
-    unittest.main()
+if __name__=="__main__": unittest.main()
