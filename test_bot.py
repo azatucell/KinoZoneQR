@@ -25,9 +25,13 @@ class KinoTests(unittest.TestCase):
 
     def test_roles_and_only_start(self):
         self.message(1,"/start")
+        self.assertIn("⚙️ Admin ofis",str(self.api.calls[-1]))
+        self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
+        self.message(1,"⚙️ Admin ofis")
         self.assertIn("📸 Post yuklash",str(self.api.calls[-1]))
         self.message(2,"/start")
         self.assertNotIn("Kino qo‘shish",str(self.api.calls[-1]))
+        self.assertNotIn("Admin ofis",str(self.api.calls[-1]))
         self.message(2,"/admin")
         self.assertIn("Faqat /start",str(self.api.calls[-1]))
         self.message(1,"⚙️ Majburiy kanal")
@@ -36,6 +40,7 @@ class KinoTests(unittest.TestCase):
         self.assertIn("obuna",str(self.api.calls[-1]))
 
     def test_archive_and_movie_code(self):
+        self.message(1,"⚙️ Admin ofis")
         self.message(1,"➕ Kino qo‘shish")
         self.message(1,video={"file_id":"v"},caption="Original")
         code=self.db.latest()[0]["code"]
@@ -58,6 +63,7 @@ class KinoTests(unittest.TestCase):
         self.assertTrue(any(p.get("chat_id")==2 and "Javob" in p.get("text","") for _,p in self.api.calls))
 
     def test_post_draft_and_link(self):
+        self.message(1,"⚙️ Admin ofis")
         self.message(1,"🔗 Havola qo‘shish")
         self.message(1,"Film | https://example.org/")
         code=self.db.latest()[0]["code"]
@@ -66,6 +72,7 @@ class KinoTests(unittest.TestCase):
         self.assertTrue(any(m=="copyMessage" and "INSTAGRAM POST LOYIHASI" in p.get("caption","") for m,p in self.api.calls))
 
     def test_broadcast_and_deletion_confirmation(self):
+        self.message(1,"⚙️ Admin ofis")
         code=self.db.add("Film","video","f")
         self.message(1,"📢 Ommaviy xabar"); self.message(1,"Test")
         self.assertEqual(self.bot.pending[1][0],"broadcast_confirm")
