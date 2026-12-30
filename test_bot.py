@@ -4,6 +4,7 @@ from pathlib import Path
 from main import Bot, Catalog, DEFAULT_ARCHIVE, post_text
 from auto_trailer import AutoTrailer, instagram_caption
 from movie_metadata import clean, genres_from_labels
+from smart_edit import promo_card, scene_plan
 
 class FakeAPI:
     def __init__(self): self.calls=[]
@@ -62,6 +63,12 @@ class KinoTests(unittest.TestCase):
         self.assertEqual(caption.count("#"),5)
         self.assertIn("#JangariKino",caption)
         self.assertIn("@kinozoneqrbot",caption)
+        self.assertTrue(promo_card("Telegram kanalga obuna bo‘ling t.me/other"))
+        self.assertFalse(promo_card("@cinema_credit"))
+        edited=scene_plan(150,[(0,8),(140,150)],[])
+        self.assertLessEqual(sum(b-a for a,b in edited),60)
+        self.assertTrue(all(a>=8 and b<=140 for a,b in edited))
+        self.assertEqual(scene_plan(30,[],[]),[(0,30)])
         self.message(2,"/start "+code)
         self.assertEqual(self.api.calls[-1][0],"sendVideo")
         self.assertEqual(self.api.calls[-1][1]["video"],"movie")
@@ -121,5 +128,6 @@ class KinoTests(unittest.TestCase):
         self.message(1,"✅ Tasdiqlash"); self.assertIsNone(self.db.get(code))
 
 if __name__=="__main__": unittest.main()
+
 
 
