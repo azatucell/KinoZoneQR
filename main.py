@@ -429,10 +429,92 @@ def menu(admin=False):
     return keyboard(rows)
 
 
+
+# Qaravul admin view: read-only, never treats historical errors as a completed repair.
+_Q_MENU = "🛡 QARAVUL 24/7"
+_Q_DETAIL = "🛠 Tuzatish holati"
+_Q_BACK = "⬅️ Admin ofis"
+_Q_BOTS = {"SkachatQr": "317c4d06-5202-4df6-ba54-0b8c6db35d2a",
+           "KinoZoneQR": "52f652c9-0d81-40ba-889f-28ee0add3f0f"}
+
+def _q_text(value):
+    return re.sub(r"[^A-Za-z0-9 _./:\-ʻ‘’]", "?", str(value))[:100]
+
+def _q_view(local, records, details=False, data_path="."):
+    import shutil
+    from urllib.request import Request, urlopen
+    now = time.time()
+    rows = []
+    for record in records:
+        try:
+            record = dict(record)
+            if 0 <= now-float(record.get("updated", record.get("time", 0))) <= 86400:
+                rows.append(record)
+        except (TypeError, ValueError):
+            continue
+    rows.sort(key=lambda r:float(r.get("updated",r.get("time",0))), reverse=True)
+    lines = [_Q_MENU]
+    key = os.getenv("QARAVUL_READ_KEY", "").strip()
+    for name, ident in _Q_BOTS.items():
+        state = "Online (joriy bot)" if name == local else "Tekshirilmagan"
+        if key:
+            try:
+                req = Request("https://bot-hosting.net/api/v1/deployments/"+ident,
+                              headers={"Authorization":"Bearer "+key})
+                with urlopen(req,timeout=3) as response:
+                    obj=json.load(response)
+                obj=obj.get("deployment",obj)
+                raw=obj.get("state","unknown")
+                state={"running":"Online","offline":"Offline","starting":"Ishga tushmoqda",
+                       "installing":"O‘rnatilmoqda","stopping":"To‘xtamoqda"}.get(raw,"Tekshirilmagan")
+            except Exception:
+                state += " (hosting API javob bermadi)"
+        lines.append(name+": "+state)
+    try:
+        usage=shutil.disk_usage(data_path)
+        lines.append("Disk: %.0f%% band"%(100*usage.used/usage.total))
+    except (OSError,ZeroDivisionError):
+        lines.append("Disk: tekshirilmagan")
+    try:
+        cur=Path("/sys/fs/cgroup/memory.current").read_text().strip()
+        cap=Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        lines.append("RAM: %d / %s MB"%(int(cur)//1048576,str(int(cap)//1048576) if cap.isdigit() else "?"))
+    except (OSError,ValueError):
+        lines.append("RAM: tekshirilmagan")
+    state_path=Path(os.getenv("QARAVUL_STATUS_PATH","data/qaravul-status.json"))
+    snapshot={}
+    try:
+        if state_path.stat().st_size <= 131072:
+            parsed=json.loads(state_path.read_text())
+            if isinstance(parsed,dict) and 0<=now-float(parsed.get("checked_at",0))<=120:
+                snapshot=parsed
+    except (OSError,ValueError,TypeError):
+        pass
+    incidents=snapshot.get("incidents",[])
+    incidents=[x for x in incidents if isinstance(x,dict) and x.get("state") in
+               {"detected","testing","repairing","deploying","blocked"}] if isinstance(incidents,list) else []
+    lines.append("Qaravul agenti: "+("heartbeat faol" if snapshot else "ulanmagan / heartbeat yo‘q"))
+    lines.append("Faol xatoliklar: "+(str(len(incidents)) if snapshot else "tekshirilmagan"))
+    lines.append("Oxirgi 24 soat ("+local+"): "+str(len(rows))+" xatolik guruhi")
+    if not snapshot:
+        lines.append("Avtomatik ta’mirlash agenti hali ulanmagan.")
+    if details:
+        for item in incidents[:5]:
+            lines.append("\n"+_q_text(item.get("bot",""))+" · "+_q_text(item.get("service",""))+
+                         "\nHolat: "+_q_text(item.get("state",""))+" · "+_q_text(item.get("code","")))
+        for item in rows[:5]:
+            lines.append("\nQayd etilgan: "+_q_text(item.get("service",""))+
+                         " · "+_q_text(item.get("reason",item.get("kind",item.get("code",""))))+
+                         "\nTakror: "+_q_text(item.get("count",1)))
+        if not incidents and not rows:
+            lines.append("Yaqinda qayd etilgan xatolik yo‘q.")
+    return "\n".join(lines), bool(incidents or rows)
+
+
 def admin_menu():
     return keyboard([["🎬 Kino qo‘shish","🛒 Savat","📁 Kino arxivi"],
                      ["📊 Statistika","⚙️ Majburiy kanal","📢 Ommaviy xabar"],
-                     ["💬 Murojaatlar","🛡 Xatolar"],["🏠 Bosh menyu"]])
+                     ["💬 Murojaatlar","🛡 Xatolar"],[_Q_MENU],["🏠 Bosh menyu"]])
 
 
 def movie_menu():
@@ -759,6 +841,15 @@ class Bot:
             return self.home(chat,uid)
         self.office_users.add(uid)
         return self.menu_message(chat,text or "⚙️ Admin ofis",reply_markup=admin_menu())
+
+    def qaravul_panel(self,chat,uid,details=False):
+        if uid not in self.admins or uid!=chat:return
+        self.pending.pop(uid,None)
+        text,errors=_q_view("KinoZoneQR",self.catalog.errors(),details)
+        rows=[[_Q_MENU]]
+        if errors:rows.append([_Q_DETAIL])
+        rows.append([_Q_BACK])
+        return self.menu_message(chat,text,reply_markup=keyboard(rows))
 
     def movie_office(self,chat,uid,text="🎬 Kino qo‘shish"):
         self.pending.pop(uid,None)
@@ -1246,6 +1337,8 @@ class Bot:
         if txt=="⚙️ Admin ofis" and admin:
             self.pending.pop(uid,None)
             return self.office(chat,uid)
+        if txt in {_Q_MENU,_Q_DETAIL} and admin and uid==chat and uid in self.office_users:
+            return self.qaravul_panel(chat,uid,txt==_Q_DETAIL)
         if txt=="🏠 Bosh menyu":
             self.pending.pop(uid,None)
             return self.home(chat,uid)
