@@ -418,8 +418,8 @@ class AutoTrailer:
         with self.catalog.db() as db:
             row=db.execute("SELECT id,state FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
             if not row or row["state"] not in ("queued","rendering","retry_wait","await_metadata","await_approval","approved","failed"):return False
-            db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE id=?",(int(time.time()),row["id"]))
-        self.wake.set();return True
+            changed=db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE id=? AND state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','failed')",(int(time.time()),row["id"])).rowcount
+        self.wake.set();return bool(changed)
 
     def approval_action(self,job_id,chat,approve):
         if chat not in self.bot.admins:return False
@@ -466,18 +466,18 @@ class AutoTrailer:
     def queue_content(self):
         with self.catalog.db() as db:
             rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
-                j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state!='superseded'
+                j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','posting','failed','unknown') AND m.code IS NOT NULL
                 ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
                 WHEN 'await_approval' THEN 2 WHEN 'approved' THEN 3 WHEN 'retry_wait' THEN 4 WHEN 'failed' THEN 5 WHEN 'await_metadata' THEN 6 WHEN 'unknown' THEN 7 WHEN 'queued' THEN 8 ELSE 9 END,
                 CASE WHEN j.state='queued' THEN j.updated ELSE -j.updated END LIMIT 10""").fetchall()
-            counts={r[0]:r[1] for r in db.execute("SELECT state,count(*) FROM trailer_jobs WHERE state!='superseded' GROUP BY state")}
+            counts={r[0]:r[1] for r in db.execute("SELECT j.state,count(*) FROM trailer_jobs j JOIN movies m ON m.code=j.code WHERE j.state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','posting','failed','unknown') GROUP BY j.state")}
         labels={"queued":"Navbatda","rendering":"Tayyorlanmoqda","retry_wait":"Qayta urinish kutilmoqda","await_metadata":"Nom yoki janr kutilmoqda","posting":"Instagramda tekshirilmoqda","published":"Joylandi","await_approval":"👀 Tasdiqlashingiz kutilmoqda","approved":"Tasdiqlandi, post navbatda","failed":"⚠️ Yuklanmay qoldi","unknown":"Natija noaniq","cancelled":"Bekor qilindi","duplicate":"Takroriy kino"}
-        msg=("🛠 Treyler navbati\n📊 Statistika\n"
+        msg=("🛒 Savat\n📊 Statistika\n"
              f"📥 Ishlanmoqda: {counts.get('rendering',0)} | ⏳ Navbatda: {counts.get('queued',0)}\n"
              f"⚠️ Yuklanmay qolgan: {counts.get('failed',0)+counts.get('retry_wait',0)} | 📝 Ma’lumot kutilmoqda: {counts.get('await_metadata',0)}\n"
              f"👀 Tasdiq kutilmoqda: {counts.get('await_approval',0)} | ⏳ Tasdiqlangan: {counts.get('approved',0)}\n"
-             f"📲 Instagramda: {counts.get('posting',0)} | ✅ Joylangan: {counts.get('published',0)}\n"
-             f"❔ Natija noaniq: {counts.get('unknown',0)} | ⏹ Bekor qilingan: {counts.get('cancelled',0)}\n"
+             f"📲 Instagramda: {counts.get('posting',0)}\n"
+             f"❔ Natija noaniq: {counts.get('unknown',0)}\n"
              "Har 10 soniyada yangilanadi.")
         buttons=[]
         place=0
@@ -515,7 +515,7 @@ class AutoTrailer:
                 buttons.append([{"text":f"⏹ {code} bekor qilish","url":f"https://t.me/kinozoneqrbot?start=cancel_{code}"}])
             if state in ("failed","cancelled","retry_wait") and not row["post_started"]:
                 buttons.append([{"text":f"🔄 {code} qayta urinish","url":f"https://t.me/kinozoneqrbot?start=retry_{code}"}])
-        return (msg[:3900] if rows else msg+"\nHozircha navbat bo‘sh."),{"inline_keyboard":buttons}
+        return (msg[:3900] if rows else msg+"\nSavat bo‘sh."),{"inline_keyboard":buttons}
 
     def list_jobs(self,chat):
         msg,markup=self.queue_content()
@@ -577,9 +577,9 @@ class AutoTrailer:
             db.execute("UPDATE trailer_jobs SET state=?,attempts=?,next_attempt=?,updated=?,detail=? WHERE id=?",
                        (state,attempt,int(time.time())+delay,int(time.time()),type(exc).__name__,job["id"]))
         if state=="retry_wait":
-            status.finish(f"🔄 Kino {job['code']}: vaqtinchalik xato. {delay} soniyadan keyin davom etadi ({attempt}/3). Yuklangan qism saqlandi.")
+            status.finish(f"🔄 Kino {job['code']}: {delay} soniyadan keyin qayta urinish ({attempt}/3).")
         else:
-            status.finish(f"⚠️ Kino {job['code']}: 3 urinishdan keyin to‘xtadi. Admin ofis → Navbat orqali qayta urinishingiz mumkin.")
+            status.finish(f"⚠️ Kino {job['code']}: 3 urinishdan keyin to‘xtadi. Savatdan qayta urining.")
 
     def correct(self,code,title,year,genre):
         with self.catalog.db() as db:
@@ -785,14 +785,14 @@ class AutoTrailer:
                                       (int(time.time()),job["id"])).rowcount:return
                     fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
                 try:
-                    status.finish(f"👀 Kino {job['code']}: treyler tayyor. Video ostidagi Instagramga joylash tugmasini bosishingiz kutilmoqda.")
+                    status.finish(f"👀 Kino {job['code']}: Treyler tayyor. Tasdiqlang.")
                     self.send_preview(fresh,item)
                 except Exception as exc:
                     # A timed-out preview may still arrive. Do not approve or publish implicitly.
                     with self.catalog.db() as db:
                         changed=db.execute("UPDATE trailer_jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'retry_wait' END,attempts=attempts+1,next_attempt=?,updated=?,detail=? WHERE id=? AND state='await_approval'",
                             (int(time.time())+30,int(time.time()),type(exc).__name__,job["id"])).rowcount
-                    if changed:status.finish(f"⚠️ Kino {job['code']}: tayyor videoni yuborishda xato. Navbatni tekshiring; Instagramga joylanmagan.")
+                    if changed:status.finish(f"⚠️ Kino {job['code']}: tayyor videoni yuborishda xato. Savatni tekshiring.")
 
     def publish_approved(self,job):
         if job["state"]!="approved" or not job["approved_at"]:return
@@ -801,7 +801,7 @@ class AutoTrailer:
         status=Progress(self,job)
         if not item or not output.is_file() or not cover.is_file():
             self.mark(job,"failed","preview_artifact_missing")
-            status.finish(f"⚠️ Kino {job['code']}: tayyor fayl topilmadi. Navbatdan qayta urinib, videoni qayta tasdiqlang.")
+            status.finish(f"⚠️ Kino {job['code']}: tayyor fayl topilmadi. Savatdan qayta urining.")
             return
         with self.catalog.db() as db:
             if not db.execute("UPDATE trailer_jobs SET state='posting',post_started=1,updated=? WHERE id=? AND state='approved' AND approved_at>0",
@@ -816,7 +816,7 @@ class AutoTrailer:
             if exc.code in (400,401,403,413,422,429):
                 if self.finalize_post(job,"failed",str(exc.code)):
                     with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET post_started=0,approved_at=0 WHERE id=?",(job["id"],))
-                status.finish(f"⚠️ Kino {job['code']}: Instagram joylanmadi (API {exc.code}). Limit yoki sozlamalarni tekshiring.")
+                status.finish(f"⚠️ Kino {job['code']}: Instagramga joylanmadi ({exc.code}).")
             else:LOG.warning("Upload response uncertain; checking status")
         except Exception:LOG.warning("Upload response uncertain; checking status")
 
