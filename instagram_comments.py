@@ -287,6 +287,7 @@ class InstagramComments:
 
     def tick(self):
         self.refresh()
+        healthy=True
         now=int(time.time())
         with self.catalog.db() as db:
             recent=db.execute("SELECT count(*) FROM instagram_comments WHERE state IN ('sending','replied','uncertain','spam_warning_sending','spam_warning_uncertain','spam_warned','spam_deleted','spam_changed') AND updated>?",(now-86400,)).fetchone()[0]
@@ -299,6 +300,7 @@ class InstagramComments:
                 data=self.request("comments",**params)
             except urllib.error.HTTPError as exc:
                 if exc.code not in (400,404):raise
+                healthy=False
                 self.bot.report_error("Instagram izohlari",exc)
                 with self.catalog.db() as db:
                     db.execute("UPDATE instagram_comment_media SET scanned=?,cursor='' WHERE id=?",(now,post["id"]))
@@ -308,6 +310,7 @@ class InstagramComments:
                 try:pages.append(self.request("comments",**params,after=post["cursor"]))
                 except urllib.error.HTTPError as exc:
                     if exc.code!=400:raise
+                    healthy=False
             item=self.movie(post)
             complete=True
             for page in pages:
@@ -317,14 +320,18 @@ class InstagramComments:
             cursor=(last.get("next_cursor") or "") if last.get("has_next") else ""
             with self.catalog.db() as db:
                 db.execute("UPDATE instagram_comment_media SET scanned=?,cursor=? WHERE id=?",(now,cursor if complete else post["cursor"],post["id"]))
+        return healthy and bool(posts)
 
     def run(self):
         LOG.info("Instagram comments monitor started")
         while True:
             try:
                 if time.time()>=self.cooldown:
-                    self.tick()
+                    if self.tick():
+                        from qaravul import recovered
+                        recovered("Instagram izohlari",evidence="Izohlar API muvaffaqiyatli tekshirildi")
             except Exception as exc:
                 LOG.warning("Instagram comments check failed: %s",type(exc).__name__)
                 self.bot.report_error("Instagram izohlari",exc)
             time.sleep(POLL)
+
