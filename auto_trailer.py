@@ -19,6 +19,7 @@ from pathlib import Path
 from movie_metadata import identify
 from smart_edit import analyze_trailer, SmartEditError, sample_metrics, scene_plan
 from film_edit import scan as scan_film_ads, clean_film
+from qaravul import fail as q_fail, recovered as q_recovered
 
 LOG=logging.getLogger("kinozoneqr.auto_trailer")
 BASE="https://api.upload-post.com"
@@ -840,6 +841,7 @@ class AutoTrailer:
                     db.execute("UPDATE trailer_jobs SET archive_chat=?,archive_message=? WHERE id=?",(str(archive),sent["message_id"],job["id"]))
         except Exception:
             LOG.warning("Movie archive unavailable")
+            q_fail("Arxiv","MOVIE_ARCHIVE_UNAVAILABLE",str(job["code"]))
             self.notify(job,f"⚠️ Kino {job['code']}: arxivga saqlashda xato.")
             if not job["archive_message"]:raise OSError("Movie archive unavailable")
 
@@ -855,6 +857,7 @@ class AutoTrailer:
                 db.execute("UPDATE trailer_jobs SET trailer_archive_message=? WHERE id=?",(sent["message_id"],job["id"]))
         except Exception:
             LOG.warning("Trailer archive unavailable")
+            q_fail("Arxiv","TRAILER_ARCHIVE_UNAVAILABLE",str(job["code"]))
             self.notify(job,f"⚠️ Kino {job['code']}: treyler arxiviga yuborilmadi.")
             raise OSError("Trailer archive unavailable")
 
@@ -879,12 +882,14 @@ class AutoTrailer:
             url=ig.get("post_url") or ig.get("url") or ""
             if not url.startswith(("https://www.instagram.com/","https://instagram.com/")): url=""
             if not self.finalize_post(job,"published",url):return True
+            q_recovered("Instagram",str(job["code"]),"Instagram posti tasdiqlandi")
             with self.catalog.db() as db:db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=63 WHERE id=?",(job["id"],))
             Progress(self,job).finish(f"✅ Instagram Reels joylandi! 100%\n🎬 Kino kodi: {job['code']}\n"+(url or "https://instagram.com/kinozoneqr"))
             self.notify(job,f"✅ Instagram Reels joylandi!\n🎬 Kino kodi: {job['code']}\n"+(url or "https://instagram.com/kinozoneqr"))
             return True
         if status in {"completed","failed","retryable","rejected","withdrawn","expired","draft","pending_approval"} or (isinstance(results,dict) and ig.get("success") is False):
             if not self.finalize_post(job,"failed",str(status or "instagram_failed")):return True
+            q_fail("Instagram",str(status or "instagram_failed"),str(job["code"]))
             Progress(self,job).finish(f"⚠️ Kino {job['code']}: Instagram joylashni tasdiqlamadi.")
             self.notify(job,f"⚠️ Kino {job['code']}: Instagram joylashni tasdiqlamadi. Avtomatik takrorlanmaydi.")
             return True
@@ -905,6 +910,7 @@ class AutoTrailer:
         # Never submit again when the server may have accepted an earlier request.
         if time.time()-job["updated"]>7200:
             if not self.finalize_post(job,"unknown"):return
+            q_fail("Instagram","POST_STATUS_UNKNOWN",str(job["code"]))
             self.notify(job,f"⚠️ Kino {job['code']}: Instagram natijasi aniqlanmadi. Profilni tekshiring; qayta post qilinmadi.")
 
     def prepare_movie(self,job,source,tmp,status):
@@ -1069,9 +1075,12 @@ class AutoTrailer:
                     self.archive_trailer(job,item,output)
                     status.step(4,True)
                     status.set("📁 Treyler tayyor",1,1,True)
+                    q_recovered("Treyler",str(job["code"]),"Shu kino montaji va arxivi muvaffaqiyatli")
+                    q_recovered("Arxiv",str(job["code"]),"Shu kino arxivga saqlandi")
                     source.unlink(missing_ok=True)
                 except Exception as exc:
                     if isinstance(exc,SmartEditError):
+                        q_fail("Treyler",type(exc).__name__,str(job["code"]))
                         self.mark(job,"failed",type(exc).__name__)
                         status.finish(f"⚠️ Kino {job['code']}: {exc} Yangi treyler yuboring; Instagramga joylanmadi.")
                         return
@@ -1158,6 +1167,7 @@ class AutoTrailer:
                 LOG.warning("Trailer worker: %s",type(exc).__name__)
                 self.bot.report_error("Treyler",exc)
             self.wake.wait(10);self.wake.clear()
+
 
 
 
