@@ -35,6 +35,25 @@ def complement(intervals,duration):
     return out
 
 def sample_metrics(source,duration):
+    if duration>300:
+        # Six timeline windows, four short seek samples each; O(1) work
+        # rather than decoding every frame of a feature-length film.
+        out=[]
+        for slot in range(6):
+            previous=None
+            for fraction in (.18,.39,.60,.81):
+                t=(slot+fraction)*duration/6
+                try:
+                    frame=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-ss",str(t),"-threads","1","-i",str(source),
+                        "-frames:v","1","-vf","scale=96:54,format=gray","-threads","1","-f","rawvideo","pipe:1"],timeout=10)
+                    if len(frame)!=96*54:continue
+                    mean=sum(frame)/len(frame)
+                    contrast=math.sqrt(sum((v-mean)**2 for v in frame)/len(frame))
+                    motion=sum(abs(a-b) for a,b in zip(frame,previous))/len(frame) if previous else 0
+                    out.append((t,min(motion,30)*1.15+min(contrast,55)*.65,mean<14 or contrast<3,motion))
+                    previous=frame
+                except (OSError,subprocess.SubprocessError):continue
+        return out
     try:
         data=subprocess.check_output(["ffmpeg","-nostdin","-loglevel","error","-threads","2","-i",str(source),
                "-t",str(duration),"-vf","fps=1/2,scale=96:54,format=gray","-an","-f","rawvideo","pipe:1"],
@@ -115,7 +134,7 @@ def scene_plan(duration,adverts,metrics):
             low=max(a,lo);high=min(b,hi)
             if high-low<3:continue
             span=min(length,high-low)
-            starts=[low+i*2 for i in range(int(max(0,high-low-span)//2)+1)]
+            starts=([max(low,min(high-span,t-span/2)) for t,_,_,_ in metrics if low<=t<high]+[low] if duration>300 else [low+i*2 for i in range(int(max(0,high-low-span)//2)+1)])
             starts.append(high-span)
             for start in starts:
                 frames=[(score,dark) for t,score,dark,motion in metrics if start<=t<start+span]
@@ -144,3 +163,4 @@ def analyze_trailer(source,duration,tmp,db_path,progress=None):
     return {"segments":spans,"source_seconds":duration,"output_seconds":sum(b-a for a,b in spans),
             "ad_segments":len(adverts),"ocr_available":ocr_ok,
             "cover_times":[a+(b-a)*.45 for a,b in spans]}
+
