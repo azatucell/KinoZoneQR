@@ -36,23 +36,25 @@ def complement(intervals,duration):
 
 def sample_metrics(source,duration):
     if duration>300:
-        # Six timeline windows, four short seek samples each; O(1) work
-        # rather than decoding every frame of a feature-length film.
+        # Sample short contiguous bursts: motion is measured within a shot,
+        # not between unrelated scenes minutes apart. Bound decoder work.
         out=[]
-        for slot in range(6):
-            previous=None
-            for fraction in (.18,.39,.60,.81):
-                t=(slot+fraction)*duration/6
-                try:
-                    frame=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-ss",str(t),"-threads","1","-i",str(source),
-                        "-frames:v","1","-vf","scale=96:54,format=gray","-threads","1","-f","rawvideo","pipe:1"],timeout=10)
-                    if len(frame)!=96*54:continue
-                    mean=sum(frame)/len(frame)
-                    contrast=math.sqrt(sum((v-mean)**2 for v in frame)/len(frame))
-                    motion=sum(abs(a-b) for a,b in zip(frame,previous))/len(frame) if previous else 0
-                    out.append((t,min(motion,30)*1.15+min(contrast,55)*.65,mean<14 or contrast<3,motion))
+        stride=96*54
+        for slot in range(16):
+            t=duration*(.04+.82*(slot+.5)/16)
+            try:
+                data=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-ss",str(t),"-threads","1","-i",str(source),
+                    "-t","6","-vf","fps=1,scale=96:54,format=gray","-an","-threads","1","-f","rawvideo","pipe:1"],timeout=15)
+                previous=None
+                for i in range(0,len(data)-stride+1,stride):
+                    frame=data[i:i+stride]
+                    mean=sum(frame)/stride
+                    contrast=math.sqrt(sum((v-mean)**2 for v in frame)/stride)
+                    motion=sum(abs(a-b) for a,b in zip(frame,previous))/stride if previous else 0
+                    score=min(motion,24)*1.1+min(contrast,55)*.65-max(0,motion-35)*.6
+                    out.append((t+i//stride,score,mean<14 or contrast<3,motion))
                     previous=frame
-                except (OSError,subprocess.SubprocessError):continue
+            except (OSError,subprocess.SubprocessError):continue
         return out
     try:
         data=subprocess.check_output(["ffmpeg","-nostdin","-loglevel","error","-threads","2","-i",str(source),
@@ -124,33 +126,36 @@ def scene_plan(duration,adverts,metrics):
     if not allowed or available<max(1.0,min(8.,duration*.25)):raise SmartEditError("Treylerda yetarli toza sahna qolmadi.")
     # Preserve a short clip (except confirmed promotional or blank segments).
     if available<=60:return allowed
-    # Select 7–8 second windows across the timeline using motion and contrast;
-    # preserve chronological order and avoid cutting into excluded intervals.
-    count=6;length=8.5;total=duration;selected=[]
-    for slot in range(count):
-        lo=total*slot/count;hi=total*(slot+1)/count
-        options=[]
-        for a,b in allowed:
-            low=max(a,lo);high=min(b,hi)
-            if high-low<3:continue
-            span=min(length,high-low)
-            starts=([max(low,min(high-span,t-span/2)) for t,_,_,_ in metrics if low<=t<high]+[low] if duration>300 else [low+i*2 for i in range(int(max(0,high-low-span)//2)+1)])
-            starts.append(high-span)
-            for start in starts:
-                frames=[(score,dark) for t,score,dark,motion in metrics if start<=t<start+span]
-                score=sum(0 if dark else x for x,dark in frames)/len(frames) if frames else 0
-                score+=min(span,length)*1.2
-                options.append((score,start,start+span))
-        if options:
-            _,a,b=max(options,key=lambda x:x[0]);selected.append((a,b))
-    selected=merge(selected,duration)
-    # If too little survives the windows, use the clean intervals sequentially, never exceed 60 seconds.
+    # Prefer longer coherent excerpts and chronological escalation.
+    # Keep the ending of feature films out of the candidate pool.
+    limit=duration*.86 if duration>300 else duration
+    candidates=[]
+    for a,b in allowed:
+        b=min(b,limit)
+        if b-a<6:continue
+        span=min(16.,b-a)
+        starts={max(a,min(b-span,t-3)) for t,_,dark,_ in metrics if a<=t<b and not dark}
+        for start in sorted(starts):
+            frames=[(score,dark,motion) for t,score,dark,motion in metrics if start<=t<start+span]
+            if len(frames)<2 or sum(d for _,d,_ in frames)>len(frames)/4:continue
+            scores=[s for s,d,_ in frames if not d]
+            if not scores:continue
+            strength=.65*sum(scores)/len(scores)+.35*max(scores)
+            strength-=sum(m>40 for _,_,m in frames)*2
+            candidates.append((strength,start,start+span))
+    # Three connected excerpts instead of six disconnected flashes.
+    selected=[]
+    for score,a,b in sorted(candidates,reverse=True):
+        if any(a<end+3 and b>start-3 for start,end in selected):continue
+        selected.append((a,b))
+        if len(selected)==3:break
+    selected=sorted(selected)
     if sum(b-a for a,b in selected)<min(25,available):
-        selected=[];left=min(55,available)
-        for a,b in allowed:
-            if left<1:break
-            end=min(b,a+left)
-            if end-a>=1:selected.append((a,end));left-=end-a
+        # Fall back to a contiguous clean excerpt rather than random cuts.
+        pool=[(a,min(b,limit)) for a,b in allowed if min(b,limit)-a>=1]
+        if not pool:raise SmartEditError("Treyler uchun xavfsiz sahna topilmadi.")
+        a,b=max(pool,key=lambda p:p[1]-p[0])
+        selected=[(a,min(b,a+55))]
     return selected
 
 def analyze_trailer(source,duration,tmp,db_path,progress=None):
