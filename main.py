@@ -675,12 +675,20 @@ class Bot:
         self.clear_ui(chat)
         return self.remember_ui(chat,self.say(chat,text,**params),"menu")
 
+    def auto_movie_pending(self,code):
+        with self.catalog.db() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trailer_jobs'").fetchone():return False
+            cols={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
+            if "auto_publish" not in cols:return False
+            job=db.execute("SELECT auto_publish,archive_message FROM trailer_jobs WHERE code=? ORDER BY updated DESC,rowid DESC LIMIT 1",(code,)).fetchone()
+            return bool(job and job["auto_publish"] and not job["archive_message"])
+
     def show(self, chat, code):
         self.clear_ui(chat)
         item = self.catalog.get(code)
         if not item:
             return self.say(chat, "❌ Kino topilmadi.")
-        if item["metadata_state"]=="pending":
+        if item["metadata_state"]=="pending" or self.auto_movie_pending(code):
             return self.say(chat,"🎞 Kino tayyorlanmoqda.")
         if item["release_type"]=="series":return self.show_episode(chat,code,1)
         title = movie_title(item)+f"\n🔑 Kod: {code}"
@@ -713,6 +721,7 @@ class Bot:
         item=self.catalog.get(code)
         if not item or item["release_type"]!="series" or item["metadata_state"]=="pending":
             return self.say(chat,"Serial topilmadi.")
+        if number==1 and self.auto_movie_pending(code):return self.say(chat,"🎞 Kino tayyorlanmoqda.")
         rows=self.catalog.episode_rows(code)
         numbers=[r["number"] for r in rows]
         if number not in numbers:return self.say(chat,"Qism hali yuklanmagan.")
@@ -1124,7 +1133,7 @@ class Bot:
         if stage=="release_type":return self.menu_message(chat,"Turini tanlang.",reply_markup=keyboard([list(RELEASE_TYPES),["❌ Bekor qilish"]]))
         if stage=="episode_total":return self.menu_message(chat,"Qismlar sonini yozing (2–999).",reply_markup=keyboard([["❌ Bekor qilish"]]))
         if stage=="genre":return self.menu_message(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
-        if stage=="trailer":return self.menu_message(chat,"Treyler yuboring (5 daqiqagacha).",reply_markup=keyboard([["❌ Bekor qilish"]]))
+        if stage=="trailer":return self.menu_message(chat,"Treyler yuboring yoki ⚡ Avtomatik treyler tugmasini bosing: kino tahrirlanadi, arxivga va Instagramga avtomatik joylanadi. Faqat tahrirlash va tarqatish huquqingiz bor videoni yuboring.",reply_markup=keyboard([["⚡ Avtomatik treyler"],["❌ Bekor qilish"]]))
         return self.menu_message(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yoki mavjud kino kodini yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def video_media(self,msg):
@@ -1162,6 +1171,9 @@ class Bot:
             draft.update(stage="trailer",genre=txt)
             return self.draft_prompt(chat,uid,draft)
         if stage=="trailer":
+            if txt=="⚡ Avtomatik treyler":
+                draft.update(stage="movie",trailer=None)
+                return self.draft_prompt(chat,uid,draft)
             kind,media=self.video_media(msg)
             if not media:return self.say(chat,"Treylerni yuboring.")
             if media.get("duration",0)>300:return self.say(chat,"5 daqiqagacha treyler yuboring.")
@@ -1173,14 +1185,14 @@ class Bot:
             if CODE.fullmatch(txt) and draft.get("release_type")!="series":
                 existing=self.catalog.get(txt)
                 if not existing or existing["release_type"]!="movie":return self.say(chat,"To‘liq kinoni yuboring.")
-                if not self.auto_trailer.queue_existing(txt,draft["title"],draft["genre"],draft["trailer"],chat):
+                if not self.auto_trailer.queue_existing(txt,draft["title"],draft["genre"],draft.get("trailer"),chat):
                     return self.say(chat,"To‘liq kinoni yuboring.")
                 code=txt
                 with self.catalog.db() as db:db.execute("UPDATE movies SET language=? WHERE code=?",(draft.get("language",""),code))
             else:
                 kind,media=self.video_media(msg)
                 if not media:return self.say(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yuboring.")
-                if media["file_id"]==draft["trailer"]["file_id"] or (media.get("file_unique_id") and media.get("file_unique_id")==draft["trailer"].get("file_unique_id")):
+                if draft.get("trailer") and (media["file_id"]==draft["trailer"]["file_id"] or (media.get("file_unique_id") and media.get("file_unique_id")==draft["trailer"].get("file_unique_id"))):
                     return self.say(chat,"To‘liq kinoni yuboring.")
                 previous=self.catalog.duplicate(media)
                 if previous:return self.say(chat,f"Avval qo‘shilgan. Kodi: {previous['code']}")
@@ -1188,7 +1200,7 @@ class Bot:
                     release_type=draft.get("release_type","movie"),episode_total=draft.get("episode_total",1))
                 self.catalog.set_unique(code,media)
                 self.catalog.update_metadata(code,draft["title"],0,draft["genre"],"manual")
-                try:self.auto_trailer.queue(code,media,chat,archive=self.catalog.setting("archive_channel"),trailer=draft["trailer"])
+                try:self.auto_trailer.queue(code,media,chat,archive=self.catalog.setting("archive_channel"),trailer=draft.get("trailer"),auto_publish=not draft.get("trailer"))
                 except Exception:
                     self.catalog.delete(code)
                     return self.say(chat,"⚠️ Kinoni qayta yuboring.")
@@ -1355,8 +1367,26 @@ class Bot:
             self.pending.pop(uid,None)
             return self.office(chat,uid,"Bekor qilindi.") if admin and uid in self.office_users else self.home(chat,uid,"Bekor qilindi.")
         mode,value=self.pending.get(uid,("",""))
-        if admin and not mode and self.new_draft(uid) and (msg.get("video") or msg.get("document") or txt in GENRES or txt in LANGUAGES or txt in RELEASE_TYPES):
+        if admin and not mode and self.new_draft(uid) and (msg.get("video") or msg.get("document") or txt in GENRES or txt in LANGUAGES or txt in RELEASE_TYPES or txt=="⚡ Avtomatik treyler"):
             self.office_users.add(uid);mode="new_flow"
+        if admin and uid==chat and not mode and not self.new_draft(uid) and self.auto_trailer:
+            kind,media=self.video_media(msg)
+            if media:
+                previous=self.catalog.duplicate(media)
+                if previous:return self.say(chat,f"Avval qo‘shilgan. Kodi: {previous['code']}")
+                from movie_metadata import clean
+                hint=(msg.get("caption") or media.get("file_name") or "")[:200]
+                name,sep,genre_hint=hint.partition("|")
+                manual_genre=next((g for g in GENRES if g.casefold()==genre_hint.strip().casefold()),"") if sep else ""
+                title,year=clean(name if manual_genre else hint)
+                code=self.catalog.add(title or "Nomi aniqlanmoqda",kind,media["file_id"])
+                self.catalog.set_unique(code,media)
+                self.catalog.update_metadata(code,title or "Nomi aniqlanmoqda",year,manual_genre,"manual" if title and manual_genre else "pending")
+                try:self.auto_trailer.queue(code,media,chat,hint=hint,archive=self.catalog.setting("archive_channel"),auto_publish=True)
+                except Exception:
+                    self.catalog.delete(code)
+                    return self.say(chat,"⚠️ Kinoni qayta yuboring.")
+                return self.office(chat,uid,f"✅ Kino avtomatik montaj savatiga qo‘shildi: {code}")
         if admin and uid in self.office_users:
             if txt=="🎬 Kino qo‘shish":
                 return self.movie_office(chat,uid)
@@ -1547,6 +1577,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
