@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from film_edit import ad_text, scan, clean_film, blur_graph
+from film_edit import ad_text, scan, clean_film, blur_graph, stationary_logos, persistent
 from auto_trailer import AutoTrailer, probe, render
 from main import Bot, Catalog, DEFAULT_ARCHIVE, post_text
 from test_bot import FakeAPI
@@ -24,6 +24,34 @@ class FilmTests(unittest.TestCase):
         graph,label=blur_graph([[2,4,[.1,.8,.5,.9]]],640,360,1)
         self.assertIn("between(t,1.000,3.000)",graph)
         self.assertIn("boxblur",graph)
+
+    def test_logo_without_text(self):
+        frames=[]
+        for n in range(8):
+            data=bytearray([45+n*20])*(320*180)
+            frames.append((320,180,data))
+        self.assertFalse(stationary_logos(frames))
+        for _,_,data in frames:
+            for y in range(152,172):
+                for x in range(284,308):
+                    data[y*320+x]=255 if (x//3+y//3)%2 else 0
+        boxes=stationary_logos(frames)
+        self.assertTrue(any(x>.7 and y>.6 for x,y,r,b in boxes),boxes)
+        self.assertFalse(stationary_logos([frames[0]]*8))
+
+    def test_repeated_unknown_brand(self):
+        label=dict(text="qwertyx",card=False,weak=True,box=(.02,.84,.16,.94))
+        stamps=list(range(10))
+        self.assertFalse(persistent(stamps,{0:[label]},10,0))
+        self.assertEqual(persistent(stamps,{i:[label] for i in stamps},10,0),[(0,10,label["box"])])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"),"requires ffmpeg")
+    def test_three_simultaneous_blurs(self):
+        regions=[(0,2,box) for box in [(0,.8933,.1725,1),(.8325,0,1,.12),(.9075,.84,.9975,.9733)]]
+        graph,label=blur_graph(regions,640,360)
+        subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=640x360:r=2:d=1",
+                        "-filter_complex_threads","1","-filter_complex",graph,"-map",f"[{label}]",
+                        "-f","null","-"],check=True,timeout=15)
 
     def test_no_edits_no_encoding(self):
         with patch("film_edit.subprocess.Popen") as run:

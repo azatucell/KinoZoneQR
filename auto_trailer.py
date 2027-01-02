@@ -1,6 +1,6 @@
 """One-at-a-time automatic trailer jobs: durable queue, no duplicate submissions."""
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from kino_features import button, description, local_time
 import base64
 import json
@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from movie_metadata import identify
 from smart_edit import analyze_trailer, SmartEditError, sample_metrics, scene_plan
-from film_edit import scan as scan_film_ads, clean_film
+from film_edit import scan as scan_film_ads, clean_film, blur_graph
 
 LOG=logging.getLogger("kinozoneqr.auto_trailer")
 BASE="https://api.upload-post.com"
@@ -150,11 +150,7 @@ def footer_graph(canvas,handle_y,variant,cover=False):
     size=(30,28,29,30,28)[variant%STYLE_COUNT]
     label=(f"drawtext={font_option()}textfile=brand_hook.txt:expansion=none:fontcolor=white:"
            f"fontsize={size}:x=174:y={handle_y+8}:borderw=2:bordercolor=black@0.82")
-    # Mask the small upper-left overlay on the source, before vertical padding.
-    corner=("[0:v]split[full][corner];[corner]crop=trunc(iw*.15/2)*2:trunc(ih*.125/2)*2:0:0,"
-            "scale=6:4:flags=area[small];[small][full]scale2ref=w=trunc(iw*.15/2)*2:h=trunc(ih*.125/2)*2:flags=bilinear[mask][base];"
-            "[base][mask]overlay=0:0[masked];")
-    return corner+(f"[masked]{canvas},{label}[canvas];[1:v]crop=52:60:0:0,scale=44:50:flags=lanczos[logo];"
+    return (f"[0:v]{canvas},{label}[canvas];[1:v]crop=52:60:0:0,scale=44:50:flags=lanczos[logo];"
             f"[canvas][logo]overlay=x=122:y={handle_y-4}:eof_action=repeat[v]")
 
 
@@ -167,7 +163,18 @@ def branded_filter(info,variant=0,palette=("black","white"),animate=False):
     return footer_graph(canvas,handle_y,variant)
 
 
-def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,length=None,variant=0,palette=None,animate=False):
+def masked_graph(graph,info,regions,start,length):
+    relevant=[r for r in regions if r[0]<start+length and r[1]>start]
+    if not relevant:return graph
+    video=next(v for v in info["streams"] if v["codec_type"]=="video")
+    w,h=video["width"],video["height"]
+    if any(abs(int(d.get("rotation",0)))%180==90 for d in video.get("side_data_list",[])):w,h=h,w
+    prefix,label=blur_graph(relevant,w,h,start)
+    if not prefix:return graph
+    return prefix+";"+graph.replace("[0:v]",f"[{label}]",1)
+
+
+def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,length=None,variant=0,palette=None,animate=False,regions=()):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     info=probe(source);duration=float(info["format"]["duration"])
     if not any(x.get("codec_type")=="video" for x in info["streams"]):raise ValueError("Video yaroqsiz")
@@ -181,7 +188,7 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
     if start is not None:args.extend(["-ss",str(start)])
     args.extend(["-i",str(source),"-i","brand_footer.png"])
     if length is not None:args.extend(["-t",str(duration)])
-    args.extend(["-filter_complex_threads","1","-filter_complex",branded_filter(info,variant,palette,animate),"-map","[v]","-map","0:a:0?",
+    args.extend(["-filter_complex_threads","1","-filter_complex",masked_graph(branded_filter(info,variant,palette,animate),info,regions,start or 0,duration),"-map","[v]","-map","0:a:0?",
           "-c:v","libx264","-preset","veryfast","-g","30","-crf","19","-maxrate","10000k","-bufsize","20000k",
           "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","192k",
           "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)])
@@ -215,7 +222,7 @@ def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,rende
     palette=choose_palette(source,duration,variant)
     spans=plan["segments"];total=plan["output_seconds"]
     if len(spans)==1 and spans[0][0]<.1 and abs(spans[0][1]-duration)<.1:
-        brand_supplied(source,output,code,tmp,render_progress,item,variant,palette)
+        encode_brand(source,output,code,tmp,render_progress,item,variant=variant,palette=palette,animate=variant%STYLE_COUNT==2,regions=plan["regions"])
         return plan
     completed=0.;segments=[]
     for i,(a,b) in enumerate(spans):
@@ -223,7 +230,7 @@ def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,rende
         part=tmp/f"smart_part{i}.mp4"
         def local_progress(n,t,base=completed):
             if render_progress:render_progress(min(total,base+n),total)
-        encode_brand(source,part,code,tmp,local_progress,item,a,length,variant,palette,animate=(i==0 and variant%STYLE_COUNT==2))
+        encode_brand(source,part,code,tmp,local_progress,item,a,length,variant,palette,regions=plan["regions"],animate=(i==0 and variant%STYLE_COUNT==2))
         segments.append(part);completed+=length
     manifest=tmp/"smart_segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
@@ -233,19 +240,20 @@ def smart_brand(source,output,code,tmp,item,db_path,analysis_progress=None,rende
     return plan
 
 
-def render(source,output,code,tmp,progress=None,item=None,variant=0):
+def render(source,output,code,tmp,progress=None,item=None,variant=0,scan_result=None):
     info=probe(source);duration=float(info["format"]["duration"])
     if duration<4:raise ValueError("Video yaroqsiz")
     palette=choose_palette(source,duration,variant)
     metrics=sample_metrics(source,duration)
-    spans=scene_plan(duration,[],metrics)
+    plan=scan_result.result() if scan_result else {"trim":0,"regions":[]}
+    spans=scene_plan(duration,[(0,plan["trim"])] if plan["trim"] else [],metrics)
     total=sum(b-a for a,b in spans)
     segments=[];completed=0.
     for i,(start,end) in enumerate(spans):
         out=Path(tmp)/f"part{i}.mp4"
         def update(n,t,base=completed):
             if progress:progress(min(total,base+n),total)
-        encode_brand(source,out,code,tmp,update,item,start,end-start,variant,palette,animate=(i==0 and variant%STYLE_COUNT==2))
+        encode_brand(source,out,code,tmp,update,item,start,end-start,variant,palette,regions=plan["regions"],animate=(i==0 and variant%STYLE_COUNT==2))
         segments.append(out);completed+=end-start
         if progress:progress(completed,total)
     manifest=Path(tmp)/"segments.txt";manifest.write_text("".join(f"file '{p.name}'\n" for p in segments))
@@ -279,7 +287,7 @@ def best_cover_time(source,duration,cover_times=None):
     return best[1]
 
 
-def make_cover(source,output,item,tmp,cover_times=None,variant=0):
+def make_cover(source,output,item,tmp,cover_times=None,variant=0,regions=()):
     source=Path(source).resolve();output=Path(output).resolve();tmp=Path(tmp).resolve()
     info=probe(source);duration=float(info["format"]["duration"])
     write_brand_text(tmp,item["code"],item,variant)
@@ -293,8 +301,9 @@ def make_cover(source,output,item,tmp,cover_times=None,variant=0):
     canvas=",".join([picture_filter(info,variant,bg,cover=True),
                    brand_label("cover_title.txt",40,title_y,5),
                    brand_label("brand_code.txt",50,code_y,color=accent)])
-    graph=footer_graph(canvas,handle_y,variant,cover=True)
-    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(best_cover_time(source,duration,cover_times)),"-i",str(source),
+    moment=best_cover_time(source,duration,cover_times)
+    graph=masked_graph(footer_graph(canvas,handle_y,variant,cover=True),info,regions,moment,.05)
+    subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","2","-ss",str(moment),"-i",str(source),
                     "-i","brand_footer.png","-filter_complex_threads","1","-filter_complex",graph,"-map","[v]","-frames:v","1","-threads","1","-q:v","2",str(output)],
                     cwd=tmp,check=True,capture_output=True,timeout=90)
 
@@ -1004,15 +1013,10 @@ class AutoTrailer:
             if not self.finalize_post(job,"unknown"):return
             self.notify(job,f"⚠️ Kino {job['code']}: Instagram natijasi aniqlanmadi. Profilni tekshiring; qayta post qilinmadi.")
 
-    def only_corner(self,job):
-        # The staged trailer already masks this exact source rectangle.
-        path=self.cache_dir()/(job["id"]+".clean.json")
-        if not path.is_file():return False
-        plan=json.loads(path.read_text())
-        return not plan["trim"] and all(box[2]<=.15 and box[3]<=.125 for _,_,box in plan["regions"])
-
-    def prepare_movie(self,job,source,tmp,status):
-        if job["film_checked"]:return source
+    def prepare_movie(self,job,source,tmp,status,scan_result):
+        if job["film_checked"]:
+            scan_result.set_result({"trim":0,"regions":[]})
+            return source
         base=self.cache_dir()/(job["id"]+".clean")
         plan_path=Path(str(base)+".json")
         def check_progress(label,n,t):
@@ -1029,6 +1033,7 @@ class AutoTrailer:
         if not plan["ocr_available"]:
             # Low-confidence scan never publishes automatically or edits video.
             plan["trim"]=0.;plan["regions"]=[]
+        scan_result.set_result(plan)
         if not plan["trim"] and not plan["regions"]:
             with self.catalog.db() as db:
                 db.execute("UPDATE trailer_jobs SET film_checked=?,film_scan_ok=? WHERE id=? AND state='rendering'",
@@ -1152,28 +1157,26 @@ class AutoTrailer:
                             self.notify(job,result)
                         else:
                             # Reuse one encode for all three chronological cuts.
-                            def movie_render_progress(n,t):
-                                if not self.active(job):raise InterruptedError("Cancelled")
-                                status.set("🎞 Treyler tayyorlanmoqda",n,t)
+                            scan_result=Future()
                             def build():
                                 def check(n,t):
                                     if not self.active(job):raise InterruptedError()
-                                render(source,output,job["code"],tmp,check,item,job["style_variant"])
+                                render(source,output,job["code"],tmp,check,item,job["style_variant"],scan_result)
                                 cuts(output,tmp)
-                            # Stage all three while OCR runs. Discard unverified edits if any ad was found.
+                            # Select scenes during OCR. Both encoders use the same verified coordinates.
                             with ThreadPoolExecutor(max_workers=1) as pool:
                                 staged=pool.submit(build)
-                                cleaned=self.prepare_movie(job,source,tmp,status)
+                                try:
+                                    cleaned=self.prepare_movie(job,source,tmp,status,scan_result)
+                                finally:
+                                    if not scan_result.done():scan_result.cancel()
                                 staged.result()
                             if not self.active(job):raise InterruptedError()
-                            if cleaned!=source and not self.only_corner(job):
-                                render(cleaned,output,job["code"],tmp,movie_render_progress,item,job["style_variant"])
-                                cuts(output,tmp)
                             for name in ("short","final"):
                                 os.replace(tmp/(name+".mp4"),cache/(job["id"]+"."+name+".mp4"))
                         status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
-                        make_cover(cleaned if not supplied else source,cover,item,tmp,plan["cover_times"] if plan else None,job["style_variant"])
+                        make_cover(cleaned if not supplied else source,cover,item,tmp,plan["cover_times"] if plan else None,job["style_variant"],plan["regions"] if plan else ())
                         status.step(3,True)
                         status.set("🖼 Muqova tayyor",1,1,True)
                         os.replace(output,ready);os.replace(cover,ready_cover)

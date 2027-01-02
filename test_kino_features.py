@@ -76,7 +76,8 @@ class Features(unittest.TestCase):
     def test_corner(self):
         tsv="text\tconf\tleft\ttop\twidth\theight\tpage_num\tblock_num\nclick\t90\t2\t8\t40\t12\t1\t1\nTV\t93\t44\t8\t20\t12\t1\t2"
         self.assertTrue(read_regions(tsv,800,450))
-        self.assertFalse(read_regions(tsv.replace("click","other"),800,450))
+        self.assertTrue(read_regions(tsv.replace("click","other"),800,450))
+        self.assertFalse(read_regions(tsv.replace("click","copyright"),800,450))
 
     def test_description(self):
         with patch.dict("os.environ",OPENAI_API_KEY=""):

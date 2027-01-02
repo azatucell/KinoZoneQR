@@ -84,28 +84,6 @@ def ocr_location(db_path):
     env["TESSDATA_PREFIX"]=str(root/"share"/"tesseract-ocr"/"5"/"tessdata")
     return str(path),env
 
-def scan_promos(source,duration,tmp,db_path,progress=None):
-    binary,env=ocr_location(db_path)
-    if not binary:return [],False
-    # Examine opening/ending and distributed frames, with a strict bounded sample count.
-    stamps=sorted({float(round(max(.1,min(duration-.15,t)),1)) for t in
-                   [0.5,2.5,duration-2,duration-0.6]+[duration*i/12 for i in range(1,12)] if duration>.5})
-    adverts=[];success=0
-    image=Path(tmp)/"promo_scan.jpg"
-    for i,t in enumerate(stamps):
-        if progress:progress(i,max(1,len(stamps)))
-        try:
-            # Central crop excludes most persistent corner credits; only clear promotional text counts.
-            subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-threads","1","-ss",str(t),"-i",str(source),
-                "-frames:v","1","-vf","crop=trunc(iw*0.90/2)*2:trunc(ih*0.84/2)*2,scale=960:-2","-threads","1",str(image)],
-                timeout=12,check=True,capture_output=True)
-            txt=subprocess.check_output([binary,str(image),"stdout","-l","eng+rus+uzb","--psm","11"],env=env,timeout=8,stderr=subprocess.DEVNULL).decode(errors="ignore")
-            success+=1
-            if promo_card(txt):adverts.append((max(0,t-2.5),min(duration,t+3.5)))
-        except (OSError,subprocess.SubprocessError):continue
-    if progress:progress(len(stamps),max(1,len(stamps)))
-    return merge(adverts,duration),bool(success)
-
 def scene_plan(duration,adverts,metrics):
     if duration<.5:raise SmartEditError("Treyler juda qisqa.")
     excluded=list(adverts)
@@ -162,10 +140,13 @@ def analyze_trailer(source,duration,tmp,db_path,progress=None):
     if progress:progress("Kadrlar tahlil qilinmoqda",0,1)
     metrics=sample_metrics(source,duration)
     if progress:progress("Kadrlar tahlil qilinmoqda",1,1)
-    adverts,ocr_ok=scan_promos(source,duration,tmp,db_path,
-         (lambda n,t:progress("Reklama yozuvlari tekshirilmoqda",n,t)) if progress else None)
+    from film_edit import scan
+    plan=scan(source,duration,tmp,db_path,
+         (lambda n,t:progress("Reklama yozuvlari tekshirilmoqda",n,t)) if progress else None,supplied=True)
+    ocr_ok=plan["ocr_available"]
+    adverts=merge(plan.get("promos",[])+([(0,plan["trim"])] if plan["trim"] else []),duration)
     spans=scene_plan(duration,adverts,metrics)
-    return {"segments":spans,"source_seconds":duration,"output_seconds":sum(b-a for a,b in spans),
+    return {"regions":plan["regions"] if ocr_ok else [],"segments":spans,"source_seconds":duration,"output_seconds":sum(b-a for a,b in spans),
             "ad_segments":len(adverts),"ocr_available":ocr_ok,
             "cover_times":[a+(b-a)*.45 for a,b in spans]}
 
