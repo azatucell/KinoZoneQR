@@ -479,15 +479,21 @@ class Bot:
         return active(dict(channel_id=settings.get("subscribe_channel"),join_url=settings.get("subscribe_url"),
                            enabled=settings.get("subscribe_enabled")=="1",session=settings.get("subscribe_session")))
 
+    def viewer_request(self,method,**params):
+        # Apply the same protection when restoring a previously delivered movie.
+        if method in ("sendVideo","sendDocument","copyMessage"):
+            params["protect_content"]=True
+        return self.api.call(method,**params)
+
     def setup_subscription(self):
         async def request(method,params):
-            return await asyncio.to_thread(self.api.call,method,**params)
+            return await asyncio.to_thread(self.viewer_request,method,**params)
         self.sub_files=ChannelFiles(str(self.catalog.path)+".subscription",self.subscription_config,
                                     self.admins.__contains__,request)
         threading.Thread(target=asyncio.run,args=(self.sub_files.work(),),daemon=True).start()
 
     def deliver(self,method,**params):
-        result=self.api.call(method,**params)
+        result=self.viewer_request(method,**params)
         if hasattr(self,"sub_files"):
             self.sub_files.delivered(method,params,result)
         return result
@@ -661,10 +667,9 @@ class Bot:
                 elif parsed.path.lower().endswith(".mp4"):
                     self.deliver("sendVideo",chat_id=chat,video=url,caption=title)
                 else:
-                    self.say(chat,title,reply_markup={"inline_keyboard":[[{"text":"▶️ Tomosha qilish","url":url}]]})
+                    return self.say(chat,"Bu kinoni bot ichida ko‘rsatib bo‘lmaydi.")
             except APIError:
-                return self.say(chat,"Havolani oching.",
-                    reply_markup={"inline_keyboard":[[{"text":"Havolani ochish","url":url}]]})
+                return self.say(chat,"Kinoni yuborib bo‘lmadi. Keyinroq qayta urinib ko‘ring.")
         else:
             method = "sendVideo" if item["kind"] == "video" else "sendDocument"
             self.deliver(method, chat_id=chat, **{item["kind"]:item["payload"]}, caption=title)
