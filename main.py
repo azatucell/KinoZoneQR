@@ -444,6 +444,14 @@ def movie_menu():
     return keyboard([["➕ Kino qo‘shish","➕ Qism qo‘shish","✏️ Tahrirlash"],["🗑 Kino o‘chirish"],["⬅️ Admin ofis"]])
 
 
+def button_labels(*layouts):
+    return {button["text"] for layout in layouts for row in layout["keyboard"] for button in row}
+
+
+USER_BUTTONS = button_labels(menu()) | {"❌ Bekor qilish"}
+ADMIN_BUTTONS = button_labels(menu(True), admin_menu(), movie_menu()) | {"🛠 Navbat","✍️ Murojaatga javob"}
+
+
 def movie_title(row):
     year=row["year"] if "year" in row.keys() else 0
     genre=row["genre"] if "genre" in row.keys() else ""
@@ -1147,6 +1155,21 @@ class Bot:
                 return self.episode_prompt(chat,uid,code,f"✅ 1-qism saqlandi. Kino kodi: {code}\nTreyler savatga qo‘shildi.")
             return self.office(chat,uid,f"✅ Savatga qo‘shildi\n🔑 Kino kodi: {code}")
 
+    def is_menu_choice(self,uid,txt):
+        if txt in USER_BUTTONS:return True
+        if uid not in self.admins:return False
+        mode=self.pending.get(uid,("",""))[0]
+        if txt in ADMIN_BUTTONS:return True
+        if mode=="broadcast_confirm":return txt=="✅ Tasdiqlash"
+        if mode=="edit_language":return txt in LANGUAGES
+        if mode=="edit_genre":return txt in GENRES
+        if mode not in ("","new_flow"):return False
+        stage=self.new_draft(uid).get("stage")
+        return ((stage=="language" and txt in LANGUAGES)
+                or (stage=="release_type" and txt in RELEASE_TYPES)
+                or (stage=="genre" and txt in GENRES)
+                or (stage=="trailer" and txt=="⚡ Avtomatik treyler"))
+
     def handle(self, update):
         if "chat_member" in update:
             return self.sub_files.event(update["chat_member"])
@@ -1281,6 +1304,9 @@ class Bot:
         self.catalog.touch(uid)
         txt=(msg.get("text") or "").strip()
         admin=uid in self.admins
+        if uid==chat and txt and msg.get("message_id") and not msg.get("forward_origin") and self.is_menu_choice(uid,txt):
+            try:self.api.call("deleteMessage",chat_id=chat,message_id=msg["message_id"])
+            except APIError:LOG.warning("Could not delete menu selection")
         command,_,arg=txt.partition(" ")
         if command.split("@")[0]=="/start":
             self.pending.pop(uid,None)
