@@ -327,9 +327,7 @@ class InstagramComments:
         while True:
             try:
                 if time.time()>=self.cooldown:
-                    if self.tick():
-                        from qaravul import recovered
-                        recovered("Instagram izohlari",evidence="Izohlar API muvaffaqiyatli tekshirildi")
+                    self.tick()
             except Exception as exc:
                 LOG.warning("Instagram comments check failed: %s",type(exc).__name__)
                 self.bot.report_error("Instagram izohlari",exc)
