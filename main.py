@@ -18,7 +18,7 @@ import sqlite3
 import time
 import threading
 import asyncio
-from subscription_files import Pair
+from subscription_files import ChannelFiles, active
 import tempfile
 import subprocess
 from pathlib import Path
@@ -615,20 +615,28 @@ class Bot:
         self.trailer_lock = threading.Lock()
         self.auto_trailer = None
 
-    def setup_pair(self):
+    def subscription_config(self):
+        with self.catalog.db() as db:
+            settings=dict(db.execute("SELECT key,value FROM settings WHERE key LIKE 'subscribe_%'"))
+        return active(dict(channel_id=settings.get("subscribe_channel"),join_url=settings.get("subscribe_url"),
+                           enabled=settings.get("subscribe_enabled")=="1",session=settings.get("subscribe_session")))
+
+    def setup_subscription(self):
         async def request(method,params):
             return await asyncio.to_thread(self.api.call,method,**params)
-        self.pair=Pair(str(self.catalog.path)+".pair",0,self.admins.__contains__,request)
-        threading.Thread(target=asyncio.run,args=(self.pair.work(),),daemon=True).start()
+        self.sub_files=ChannelFiles(str(self.catalog.path)+".subscription",self.subscription_config,
+                                    self.admins.__contains__,request)
+        threading.Thread(target=asyncio.run,args=(self.sub_files.work(),),daemon=True).start()
 
     def deliver(self,method,**params):
         result=self.api.call(method,**params)
-        if hasattr(self,"pair"):
-            self.pair.delivered(method,params,result)
+        if hasattr(self,"sub_files"):
+            self.sub_files.delivered(method,params,result)
         return result
 
     def check_channel(self, uid, chat):
-        channel = self.catalog.setting("subscribe_channel")
+        config=self.subscription_config()
+        channel=config[0] if config else None
         if uid in self.admins or not channel:
             return True
         try:
@@ -646,6 +654,14 @@ class Bot:
         channel, _, link = arg.partition("|")
         channel, link = channel.strip(), link.strip()
         key = "archive_channel" if archive else "subscribe_channel"
+        if not archive and channel.lower() in ("on","off"):
+            enable=channel.lower()=="on"
+            if enable and not self.catalog.setting(key):
+                return self.say(chat,"Avval kanalni tanlang.")
+            if enable and not self.subscription_config():
+                self.catalog.set_setting("subscribe_session",secrets.token_hex(12))
+            self.catalog.set_setting("subscribe_enabled","1" if enable else "0")
+            return self.say(chat,"Majburiy obuna yoqildi." if enable else "Majburiy obuna o‘chirildi.",reply_markup=admin_menu())
         if channel.lower() == "off":
             self.catalog.set_setting(key,"")
             return self.say(chat,"✅ Kanal o‘chirildi.",reply_markup=admin_menu())
@@ -667,8 +683,11 @@ class Bot:
         except APIError:
             return self.say(chat,"Kanal topilmadi yoki botga ruxsat berilmagan.")
         if not archive:
+            self.catalog.set_setting("subscribe_enabled","0")
             self.catalog.set_setting("subscribe_url",link)
         self.catalog.set_setting(key,str(target["id"]))
+        if not archive:
+            return self.say(chat,"Kanal saqlandi. Majburiy obuna o‘chiq. Yoqish uchun shu bo‘limga kirib on yuboring.",reply_markup=admin_menu())
         return self.say(chat,"✅ Saqlandi.",reply_markup=admin_menu())
 
     def broadcast(self, chat, message):
@@ -1289,34 +1308,8 @@ class Bot:
             return self.office(chat,uid,f"✅ Savatga qo‘shildi\n🔑 Kino kodi: {code}")
 
     def handle(self, update):
-        if hasattr(self,"pair"):
-            if "my_chat_member" in update:
-                return self.pair.block(update["my_chat_member"])
-            cb=update.get("callback_query") or {}
-            msg=cb.get("message") or update.get("message") or {}
-            uid=(cb or msg).get("from",{}).get("id")
-            if uid and msg.get("chat",{}).get("type")=="private" and uid==msg["chat"]["id"]:
-                text=(msg.get("text") or "").strip() if not cb else ""
-                command,_,arg=text.partition(" ")
-                start=command.split("@")[0]=="/start"
-                check=cb.get("data")=="pair_check"
-                match=re.fullmatch(r"pair_check:([0-9]{5,8})",cb.get("data") or "")
-                check=check or bool(match)
-                code=match[1] if match else (arg.strip() if start else text)
-                if check or (start and arg=="pair"):
-                    required=asyncio.run(self.pair.checked_gate(uid,start,True))
-                else:
-                    required=self.pair.gate(uid,start)
-                if required and CODE.fullmatch(code) and "reply_markup" in required:
-                    required["reply_markup"]["inline_keyboard"][-1][0]["callback_data"]="pair_check:"+code
-                if cb and (required or check):
-                    try:self.api.call("answerCallbackQuery",callback_query_id=cb["id"])
-                    except APIError:pass
-                if required:return self.api.call("sendMessage",**required)
-                if match:
-                    if self.check_channel(uid,uid):return self.show(uid,code)
-                    return
-                if check:return self.welcome(uid,uid)
+        if "chat_member" in update:
+            return self.sub_files.event(update["chat_member"])
         callback=update.get("callback_query")
         if callback:
             uid=callback.get("from",{}).get("id")
@@ -1527,7 +1520,7 @@ class Bot:
                 return self.menu_message(chat,f"📁 Arxiv: {arc}\nOxirgi kinolar:\n"+"\n".join(f"{r['code']} — {r['title']}" for r in self.catalog.latest()),reply_markup=admin_menu())
             if txt=="⚙️ Majburiy kanal":
                 sub=self.catalog.setting("subscribe_channel") or "Sozlanmagan"
-                return self.prompt(uid,chat,"channel",f"📢 Kanal: {sub}\n@kanal yoki -100... | https://t.me/+... yuboring.\nO‘chirish: off")
+                return self.prompt(uid,chat,"channel",f"📢 Kanal: {sub}\nHolati: {'Yoqilgan' if self.subscription_config() else 'O‘chiq'}\n@kanal yoki -100... | https://t.me/+... yuboring.\nYoqish: on  •  O‘chirish: off")
             if txt=="🛡 Xatolar":
                 self.pending.pop(uid,None)
                 return self.error_panel(chat,uid)
@@ -1657,11 +1650,11 @@ def main():
         bot.instagram_comments = InstagramComments(bot)
         bot.instagram_comments.start()
     LOG.info("Bot started: @%s", me.get("username"))
-    if os.getenv("PAIR_SYNC_SECRET"):bot.setup_pair()
+    bot.setup_subscription()
     offset = 0
     while True:
         try:
-            updates = api.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message","callback_query","my_chat_member"])
+            updates = api.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message","callback_query","chat_member"])
             q_pulse()
         except APIError as exc:
             # APIError text here is intentionally constructed by Telegram.call.
