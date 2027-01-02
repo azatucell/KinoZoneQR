@@ -1,5 +1,7 @@
 """One-at-a-time automatic trailer jobs: durable queue, no duplicate submissions."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from kino_features import button, description, local_time
 import base64
 import json
 import logging
@@ -47,8 +49,9 @@ def genre_style(item):
     return STYLE_GENRES.get(genre,("Davomi Telegramda!","Keyingi voqeani o‘tkazib yubormang!","Kinolar"))
 
 
-def instagram_caption(item):
+def instagram_caption(item,blurb=""):
     _,hook,tag=genre_style(item)
+    hook=blurb or hook
     genre=item["genre"] or ""
     title=item["title"]
     language={"uz":"O‘zbekcha","ru":"Русский","kk":"Қазақша"}.get(item["language"],"") if "language" in item.keys() else ""
@@ -147,7 +150,11 @@ def footer_graph(canvas,handle_y,variant,cover=False):
     size=(30,28,29,30,28)[variant%STYLE_COUNT]
     label=(f"drawtext={font_option()}textfile=brand_hook.txt:expansion=none:fontcolor=white:"
            f"fontsize={size}:x=174:y={handle_y+8}:borderw=2:bordercolor=black@0.82")
-    return (f"[0:v]{canvas},{label}[canvas];[1:v]crop=52:60:0:0,scale=44:50:flags=lanczos[logo];"
+    # Mask the small upper-left overlay on the source, before vertical padding.
+    corner=("[0:v]split[full][corner];[corner]crop=trunc(iw*.15/2)*2:trunc(ih*.125/2)*2:0:0,"
+            "scale=6:4:flags=area[small];[small][full]scale2ref=w=trunc(iw*.15/2)*2:h=trunc(ih*.125/2)*2:flags=bilinear[mask][base];"
+            "[base][mask]overlay=0:0[masked];")
+    return corner+(f"[masked]{canvas},{label}[canvas];[1:v]crop=52:60:0:0,scale=44:50:flags=lanczos[logo];"
             f"[canvas][logo]overlay=x=122:y={handle_y-4}:eof_action=repeat[v]")
 
 
@@ -175,7 +182,7 @@ def encode_brand(source,output,code,tmp,progress=None,item=None,start=None,lengt
     args.extend(["-i",str(source),"-i","brand_footer.png"])
     if length is not None:args.extend(["-t",str(duration)])
     args.extend(["-filter_complex_threads","1","-filter_complex",branded_filter(info,variant,palette,animate),"-map","[v]","-map","0:a:0?",
-          "-c:v","libx264","-preset","veryfast","-crf","19","-maxrate","10000k","-bufsize","20000k",
+          "-c:v","libx264","-preset","veryfast","-g","30","-crf","19","-maxrate","10000k","-bufsize","20000k",
           "-threads","2","-pix_fmt","yuv420p","-c:a","aac","-ar","48000","-ac","2","-b:a","192k",
           "-movflags","+faststart","-progress","pipe:1","-nostats",str(output)])
     with subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,cwd=tmp) as proc:
@@ -245,6 +252,16 @@ def render(source,output,code,tmp,progress=None,item=None,variant=0):
     subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-f","concat","-safe","1","-i",str(manifest),
                     "-c","copy","-movflags","+faststart",str(output)],check=True,timeout=60,capture_output=True)
 
+
+def cuts(master,tmp):
+    # Two overlapping chronological edits from a single master. One-second GOP.
+    duration=float(probe(master)["format"]["duration"])
+    for name,start,end in (("short",0,duration*.67),("final",int(duration*.34),duration)):
+        path=Path(tmp)/(name+".mp4")
+        subprocess.run(["ffmpeg","-nostdin","-loglevel","error","-y","-ss",str(start),"-i",str(master),
+                        "-t",str(end-start),"-c","copy","-movflags","+faststart",str(path)],
+                       check=True,capture_output=True,timeout=60)
+        if path.stat().st_size<1000:raise ValueError("Empty trailer")
 
 def best_cover_time(source,duration,cover_times=None):
     best=(float("-inf"),max(0,duration*0.2))
@@ -483,12 +500,13 @@ class AutoTrailer:
         self.wake=threading.Event()
         self.queue_views={}
         self.queue_lock=threading.Lock()
+        self.description_lock=threading.Lock()
         with self.catalog.db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS trailer_jobs (
                 id TEXT PRIMARY KEY, code TEXT NOT NULL, file_id TEXT NOT NULL, file_size INTEGER NOT NULL,
                 chat INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL, detail TEXT DEFAULT '')""")
             columns={r[1] for r in db.execute("PRAGMA table_info(trailer_jobs)")}
-            for name,definition in (("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0"),("preview_message","INTEGER DEFAULT 0"),("approved_at","INTEGER DEFAULT 0"),("style_variant","INTEGER NOT NULL DEFAULT 0"),("film_checked","INTEGER NOT NULL DEFAULT 0"),("film_scan_ok","INTEGER NOT NULL DEFAULT 0"),("original_file_id","TEXT DEFAULT ''"),("auto_publish","INTEGER NOT NULL DEFAULT 0")):
+            for name,definition in (("choice","INTEGER DEFAULT 1"),("options","TEXT DEFAULT ''"),("blurb","TEXT DEFAULT ''"),("filename","TEXT DEFAULT ''"),("hint","TEXT DEFAULT ''"),("archive_chat","TEXT DEFAULT ''"),("archive_message","INTEGER DEFAULT 0"),("progress_message","INTEGER DEFAULT 0"),("trailer_archive_message","INTEGER DEFAULT 0"),("attempts","INTEGER DEFAULT 0"),("next_attempt","INTEGER DEFAULT 0"),("post_started","INTEGER DEFAULT 0"),("progress_text","TEXT DEFAULT ''"),("stage_index","INTEGER DEFAULT -1"),("stage_mask","INTEGER DEFAULT 0"),("trailer_file_id","TEXT DEFAULT ''"),("movie_file_size","INTEGER DEFAULT 0"),("preview_message","INTEGER DEFAULT 0"),("approved_at","INTEGER DEFAULT 0"),("style_variant","INTEGER NOT NULL DEFAULT 0"),("film_checked","INTEGER NOT NULL DEFAULT 0"),("film_scan_ok","INTEGER NOT NULL DEFAULT 0"),("original_file_id","TEXT DEFAULT ''"),("auto_publish","INTEGER NOT NULL DEFAULT 0")):
                 if name not in columns: db.execute(f"ALTER TABLE trailer_jobs ADD COLUMN {name} {definition}")
             db.execute("UPDATE trailer_jobs SET stage_index=1,stage_mask=stage_mask|1 WHERE state='await_metadata'")
             db.execute("UPDATE trailer_jobs SET stage_index=5,stage_mask=stage_mask|31 WHERE state IN ('posting','unknown')")
@@ -497,6 +515,7 @@ class AutoTrailer:
             db.execute("UPDATE trailer_jobs SET state='queued' WHERE state='rendering'")
 
     def start(self):
+        threading.Thread(target=self.publish_loop,daemon=True,name="scheduled-posts").start()
         threading.Thread(target=self.refresh_preview_buttons,daemon=True,name="preview-buttons").start()
         threading.Thread(target=self.loop,daemon=True,name="auto-trailer").start()
         threading.Thread(target=self.poll_loop,daemon=True,name="instagram-status").start()
@@ -548,15 +567,88 @@ class AutoTrailer:
             changed=db.execute("UPDATE trailer_jobs SET state='cancelled',updated=? WHERE id=? AND state IN ('queued','rendering','retry_wait','await_metadata','await_approval','approved','failed')",(int(time.time()),row["id"])).rowcount
         self.wake.set();return bool(changed)
 
-    def approval_action(self,job_id,chat,approve):
+    def video_path(self,job):
+        suffix={2:".short.mp4",3:".final.mp4"}.get(job["choice"],".trailer.mp4")
+        return self.cache_dir()/(job["id"]+suffix)
+
+    def send_options(self,job):
+        chat=job["chat"]
+        jid=job["id"]
+        scope="options:"+jid
+        self.bot.clear_ui(chat,scope)
+        ids=[]
+        with tempfile.TemporaryDirectory(dir=self.cache_dir()) as tmp:
+            for n,label in enumerate(("To‘liq","Kirish va rivoj","Keskin sahnalar"),1):
+                path=self.video_path(dict(job,choice=n))
+                sent=self.bot.api.upload_video(chat,archive_version(path,tmp),f"🎞 {job['code']} · {n}/3 · {label}")
+                self.bot.remember_ui(chat,sent,scope)
+                ids.append(sent["video"]["file_id"])
+        with self.catalog.db() as db:
+            if not db.execute("UPDATE trailer_jobs SET options=? WHERE id=? AND state='await_approval' AND choice=0",
+                              (json.dumps(ids),jid)).rowcount:return
+        buttons=[[button(str(n),f"pick:{jid}:{n}") for n in (1,2,3)],[button("❌ Bekor qilish","reject:"+jid)]]
+        self.bot.remember_ui(chat,self.bot.say(chat,f"🎬 {job['code']} · Qaysi treylerni tanlaysiz?",reply_markup={"inline_keyboard":buttons}),scope)
+
+    def choose(self,job,n):
+        chat,jid=job["chat"],job["id"]
+        if chat not in self.bot.admins or job["choice"] or not job["options"] or n not in (1,2,3):return
+        item=self.catalog.get(job["code"])
+        if not item:return
+        archive=job["archive_chat"] or self.catalog.setting("archive_channel")
+        sent=self.bot.api.call("sendVideo",chat_id=archive,video=json.loads(job["options"])[n-1],
+                               caption="🎞 TREYLER ARXIVI\n"+self.caption(item))
+        with self.catalog.db() as db:
+            changed=db.execute("""UPDATE trailer_jobs SET choice=?,trailer_archive_message=?
+                WHERE id=? AND chat=? AND state='await_approval' AND choice=0""",
+                (n,sent["message_id"],jid,chat)).rowcount
+        if not changed:
+            self.bot.api.call("deleteMessage",chat_id=archive,message_id=sent["message_id"])
+            return
+        self.bot.clear_ui(chat,"options:"+jid)
+        fresh=self.waiting_job(jid,chat)
+        if fresh:self.send_preview(fresh,item)
+
+    def describe(self,job):
+        jid,chat=job["id"],job["chat"]
+        def work():
+            try:
+                item=self.catalog.get(job["code"])
+                if not item:return
+                text,ai=description(item)
+                with self.catalog.db() as db:
+                    if not db.execute("UPDATE trailer_jobs SET blurb=? WHERE id=? AND state='await_approval'",(text,jid)).rowcount:return
+                fresh=self.waiting_job(jid,chat)
+                if fresh:
+                    self.send_preview(fresh,item)
+                    if not ai:self.bot.say(chat,"AI ulanmagan yoki javob bermadi. Janrga mos tayyor matn qo‘yildi.")
+            finally:self.description_lock.release()
+        if self.description_lock.acquire(False):
+            threading.Thread(target=work,daemon=True).start()
+        else:self.bot.say(chat,"Tavsif tayyorlanmoqda.")
+
+    def due_job(self):
+        with self.catalog.db() as db:
+            return db.execute("""SELECT * FROM trailer_jobs WHERE state='approved' AND approved_at>0
+                AND approved_at<=? ORDER BY approved_at LIMIT 1""",(int(time.time()),)).fetchone()
+
+    def publish_loop(self):
+        while True:
+            try:
+                job=self.due_job()
+                if job:self.publish_approved(job)
+            except Exception as exc:
+                LOG.warning("Post worker: %s",type(exc).__name__)
+            time.sleep(3)
+
+    def approval_action(self,job_id,chat,approve,scheduled=0):
         if chat not in self.bot.admins:return False
         with self.catalog.db() as db:
             row=db.execute("SELECT * FROM trailer_jobs WHERE id=? AND chat=?",(job_id,chat)).fetchone()
             if not row or row["post_started"]:return False
             if approve:
-                if row["state"]!="await_approval":return False
+                if row["state"]!="await_approval" or not row["choice"] or not row["trailer_archive_message"]:return False
                 changed=db.execute("UPDATE trailer_jobs SET state='approved',approved_at=?,updated=? WHERE id=? AND state='await_approval'",
-                                   (int(time.time()),int(time.time()),job_id)).rowcount
+                                   (scheduled or int(time.time()),int(time.time()),job_id)).rowcount
             else:
                 if row["state"] not in ("await_approval","approved"):return False
                 changed=db.execute("UPDATE trailer_jobs SET state='cancelled',updated=?,detail='admin_cancel' WHERE id=? AND state IN ('await_approval','approved')",
@@ -564,13 +656,17 @@ class AutoTrailer:
         if changed:
             self.bot.clear_ui(chat,"cover:"+job_id)
             self.bot.clear_ui(chat,"studio:"+job_id)
+            self.bot.clear_ui(chat,"options:"+job_id)
             if not approve:self.bot.clear_ui(chat,"preview:"+job_id,extra=(row["preview_message"],))
-            Progress(self,row).finish(f"✅ Kino {row['code']}: Instagramga joylash tasdiqlandi." if approve else f"⏹ Kino {row['code']}: Instagram posti bekor qilindi.")
+            elif scheduled:
+                try:self.bot.api.call("editMessageReplyMarkup",chat_id=chat,message_id=row["preview_message"],reply_markup={"inline_keyboard":[]})
+                except Exception:pass
+            Progress(self,row).finish(f"📅 {row['code']} · {local_time(scheduled)} (Toshkent)" if scheduled else f"✅ Kino {row['code']}: Instagramga joylash tasdiqlandi." if approve else f"⏹ Kino {row['code']}: Instagram posti bekor qilindi.")
             self.wake.set()
         return bool(changed)
 
     def preview_markup(self,job):
-        return {"inline_keyboard":[[
+        return {"inline_keyboard":[[button("📅 Avtopost","plan:"+job["id"]),button("📝 AI tavsif","desc:"+job["id"])],[
             {"text":"📲 Instagramga joylash","callback_data":"approve:"+job["id"]},
             {"text":"🔄 Qayta ishlash","callback_data":"rework:"+job["id"]},
             {"text":"❌ Bekor qilish","callback_data":"reject:"+job["id"]}],
@@ -620,7 +716,7 @@ class AutoTrailer:
     def cover_choices(self,job_id,chat):
         job=self.waiting_job(job_id,chat)
         if not job:return False
-        source=self.cache_dir()/(job_id+".trailer.mp4")
+        source=self.video_path(job)
         if not source.is_file():return False
         self.bot.clear_ui(chat,"cover:"+job_id)
         self.bot.clear_ui(chat,"studio:"+job_id)
@@ -648,7 +744,7 @@ class AutoTrailer:
         self.bot.clear_ui(chat,"cover:"+job_id)
         self.bot.clear_ui(chat,"studio:"+job_id)
         item=self.catalog.get(job["code"])
-        caption=f"🎞 TREYLER TAYYOR • ✅ {number}-muqova tanlandi\n\n"+instagram_caption(item)
+        caption=f"🎞 TREYLER TAYYOR • ✅ {number}-muqova tanlandi\n\n"+instagram_caption(item,job["blurb"])
         try:
             if not job["preview_message"]:raise ValueError("Preview missing")
             self.bot.api.call("editMessageCaption",chat_id=chat,message_id=job["preview_message"],caption=caption[:1024],reply_markup=self.preview_markup(job))
@@ -669,11 +765,12 @@ class AutoTrailer:
             except Exception:LOG.warning("Previous trailer retained in archive")
 
     def send_preview(self,job,item):
+        if not job["choice"]:return self.send_options(job)
         archive=job["archive_chat"] or self.catalog.setting("archive_channel")
         message=job["trailer_archive_message"]
         if not archive or not message:raise OSError("Treyler arxivda topilmadi")
         markup=self.preview_markup(job)
-        caption="🎞 TREYLER TAYYOR — tasdiqlashingiz kutilmoqda\n\n"+instagram_caption(item)
+        caption="🎞 TREYLER TAYYOR — tasdiqlashingiz kutilmoqda\n\n"+instagram_caption(item,job["blurb"])
         self.bot.clear_ui(job["chat"],"preview:"+job["id"],extra=(job["preview_message"],))
         sent=self.bot.api.call("copyMessage",chat_id=job["chat"],from_chat_id=archive,message_id=message,
                               caption=caption[:1024],reply_markup=markup)
@@ -694,7 +791,7 @@ class AutoTrailer:
 
     def queue_content(self):
         with self.catalog.db() as db:
-            rows=db.execute("""SELECT j.code,j.state,j.post_started,j.progress_text,j.next_attempt,
+            rows=db.execute("""SELECT j.code,j.state,j.approved_at,j.post_started,j.progress_text,j.next_attempt,
                 j.detail,j.stage_index,j.stage_mask,j.trailer_file_id,m.title FROM trailer_jobs j LEFT JOIN movies m ON m.code=j.code WHERE j.state IN ('queued','rendering','retry_wait','await_approval','approved','posting') AND m.code IS NOT NULL
                 ORDER BY CASE j.state WHEN 'rendering' THEN 0 WHEN 'posting' THEN 1
                 WHEN 'await_approval' THEN 2 WHEN 'approved' THEN 3 WHEN 'retry_wait' THEN 4 WHEN 'failed' THEN 5 WHEN 'await_metadata' THEN 6 WHEN 'unknown' THEN 7 WHEN 'queued' THEN 8 ELSE 9 END,
@@ -715,7 +812,7 @@ class AutoTrailer:
             elif state=="await_approval":
                 msg+="\n⌛ Qolgan: tasdiqlashingizga bog‘liq"
             elif state=="approved":
-                msg+="\n⌛ Qolgan: Instagramga yuborish navbatiga bog‘liq"
+                msg+="\n📅 "+local_time(row["approved_at"])+" · Toshkent" if row["approved_at"]>time.time() else "\n⌛ Instagramga yuborilmoqda"
             elif state in ("rendering","posting") and not row["progress_text"]:
                 msg+="\n⏳ Foiz: hisoblanmoqda\n⌛ Qolgan: hisoblanmoqda"
             index=row["stage_index"]
@@ -782,7 +879,7 @@ class AutoTrailer:
             # Keep interrupted downloads for a day, but stop them from filling the disk indefinitely.
             remove=row["state"] in ("published","cancelled","unknown","duplicate","superseded") or (row["state"] in ("failed","await_metadata") and (now-row["updated"]>86400 or shutil.disk_usage(cache).free<350*CHUNK))
             if remove:
-                for suffix in (".mp4",".trailer.mp4",".cover.jpg",".cover-choice-1.jpg",".cover-choice-2.jpg",".cover-choice-3.jpg",".clean.mp4",".clean.mkv",".clean.json",".clean.working.mp4",".clean.working.mkv",".clean.tmp"):
+                for suffix in (".short.mp4",".final.mp4",".mp4",".trailer.mp4",".cover.jpg",".cover-choice-1.jpg",".cover-choice-2.jpg",".cover-choice-3.jpg",".clean.mp4",".clean.mkv",".clean.json",".clean.working.mp4",".clean.working.mkv",".clean.tmp"):
                     (cache/(row["id"]+suffix)).unlink(missing_ok=True)
 
     def free_space(self,needed,keep):
@@ -907,6 +1004,13 @@ class AutoTrailer:
             if not self.finalize_post(job,"unknown"):return
             self.notify(job,f"⚠️ Kino {job['code']}: Instagram natijasi aniqlanmadi. Profilni tekshiring; qayta post qilinmadi.")
 
+    def only_corner(self,job):
+        # The staged trailer already masks this exact source rectangle.
+        path=self.cache_dir()/(job["id"]+".clean.json")
+        if not path.is_file():return False
+        plan=json.loads(path.read_text())
+        return not plan["trim"] and all(box[2]<=.15 and box[3]<=.125 for _,_,box in plan["regions"])
+
     def prepare_movie(self,job,source,tmp,status):
         if job["film_checked"]:return source
         base=self.cache_dir()/(job["id"]+".clean")
@@ -990,7 +1094,7 @@ class AutoTrailer:
                 try:
                     if not self.active(job):raise InterruptedError("Cancelled")
                     cleaned=next((cache/(job["id"]+ext) for ext in (".clean.mp4",".clean.mkv") if (cache/(job["id"]+ext)).is_file()),source) if not job["film_checked"] else source
-                    if item["metadata_state"]!="pending" and ready.is_file() and ready_cover.is_file():
+                    if item["metadata_state"]!="pending" and ready.is_file() and ready_cover.is_file() and (supplied or all((cache/(job["id"]+ext)).is_file() for ext in (".short.mp4",".final.mp4"))):
                         status.set("🎞 Tayyor treyler tiklandi",1,1,True)
                         for index in range(4):status.step(index,True)
                         output=ready;cover=ready_cover
@@ -1047,13 +1151,26 @@ class AutoTrailer:
                             else:result+="\nReklama yozuvlarini tekshirish imkoni bo‘lmadi."
                             self.notify(job,result)
                         else:
-                            # Scan/edit full movie once, then generate short highlights
-                            # from the clean output. No whole-film encoding if no edits.
-                            cleaned=self.prepare_movie(job,source,tmp,status)
+                            # Reuse one encode for all three chronological cuts.
                             def movie_render_progress(n,t):
                                 if not self.active(job):raise InterruptedError("Cancelled")
                                 status.set("🎞 Treyler tayyorlanmoqda",n,t)
-                            render(cleaned,output,job["code"],tmp,movie_render_progress,item,job["style_variant"])
+                            def build():
+                                def check(n,t):
+                                    if not self.active(job):raise InterruptedError()
+                                render(source,output,job["code"],tmp,check,item,job["style_variant"])
+                                cuts(output,tmp)
+                            # Stage all three while OCR runs. Discard unverified edits if any ad was found.
+                            with ThreadPoolExecutor(max_workers=1) as pool:
+                                staged=pool.submit(build)
+                                cleaned=self.prepare_movie(job,source,tmp,status)
+                                staged.result()
+                            if not self.active(job):raise InterruptedError()
+                            if cleaned!=source and not self.only_corner(job):
+                                render(cleaned,output,job["code"],tmp,movie_render_progress,item,job["style_variant"])
+                                cuts(output,tmp)
+                            for name in ("short","final"):
+                                os.replace(tmp/(name+".mp4"),cache/(job["id"]+"."+name+".mp4"))
                         status.step(2,True)
                         status.set("🖼 Instagram muqovasi tayyorlanmoqda",0,1,True,30)
                         make_cover(cleaned if not supplied else source,cover,item,tmp,plan["cover_times"] if plan else None,job["style_variant"])
@@ -1066,7 +1183,11 @@ class AutoTrailer:
                     if not supplied and cleaned!=source:
                         job,item=self.archive_clean_movie(job,item,source,cleaned,status)
                     self.archive_metadata(job,item)
-                    self.archive_trailer(job,item,output)
+                    if supplied or job["trailer_archive_message"]:
+                        self.archive_trailer(job,item,output)
+                    else:
+                        with self.catalog.db() as db:
+                            db.execute("UPDATE trailer_jobs SET choice=0 WHERE id=?",(job["id"],))
                     status.step(4,True)
                     status.set("📁 Treyler tayyor",1,1,True)
                     source.unlink(missing_ok=True)
@@ -1086,18 +1207,11 @@ class AutoTrailer:
                     self.mark(job,"cancelled");return
                 with self.catalog.db() as db:
                     fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
-                    automatic=bool(fresh["auto_publish"] and fresh["film_scan_ok"] and not supplied and item["metadata_state"]!="pending")
-                    now=int(time.time())
-                    if not db.execute("UPDATE trailer_jobs SET state=?,approved_at=?,stage_index=5,stage_mask=stage_mask|31,updated=? WHERE id=? AND state='rendering'",
-                                      ("approved" if automatic else "await_approval",now if automatic else 0,now,job["id"])).rowcount:return
+                    if not db.execute("UPDATE trailer_jobs SET state='await_approval',approved_at=0,stage_index=5,stage_mask=stage_mask|31,updated=? WHERE id=? AND state='rendering'",
+                                      (int(time.time()),job["id"])).rowcount:return
                     fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
-                if automatic:
-                    status.finish(f"✅ Kino {job['code']}: tayyor, Instagramga avtomatik yuborilmoqda.")
-                    self.clear_previous_trailers(fresh)
-                    self.wake.set()
-                    return
                 try:
-                    status.finish(f"👀 Kino {job['code']}: Treyler tayyor. Tasdiqlang.")
+                    status.finish(f"👀 Kino {job['code']}: "+("Treyler tayyor. Tasdiqlang." if fresh["choice"] else "3 ta treyler tayyor. Bittasini tanlang."))
                     self.send_preview(fresh,item)
                     self.clear_previous_trailers(fresh)
                 except Exception as exc:
@@ -1108,9 +1222,9 @@ class AutoTrailer:
                     if changed:status.finish(f"⚠️ Kino {job['code']}: tayyor videoni yuborishda xato. Savatni tekshiring.")
 
     def publish_approved(self,job):
-        if job["state"]!="approved" or not job["approved_at"]:return
+        if job["state"]!="approved" or not 0<job["approved_at"]<=time.time():return
         item=self.catalog.get(job["code"])
-        cache=self.cache_dir();output=cache/(job["id"]+".trailer.mp4");cover=cache/(job["id"]+".cover.jpg")
+        cache=self.cache_dir();output=self.video_path(job);cover=cache/(job["id"]+".cover.jpg")
         status=Progress(self,job)
         if not item or not output.is_file() or not cover.is_file():
             self.mark(job,"failed","preview_artifact_missing")
@@ -1122,7 +1236,7 @@ class AutoTrailer:
                               (int(time.time()),job["id"])).rowcount:return
         status.set("📲 Instagramga yuborilmoqda",0,0,True)
         try:
-            data=submit(output,instagram_caption(item),job["id"],cover)
+            data=submit(output,instagram_caption(item,job["blurb"]),job["id"],cover)
             with self.catalog.db() as db:
                 fresh=db.execute("SELECT * FROM trailer_jobs WHERE id=?",(job["id"],)).fetchone()
             self.result(fresh,data)
@@ -1150,10 +1264,9 @@ class AutoTrailer:
             try:
                 self.cleanup()
                 with self.catalog.db() as db:
-                    job=db.execute("SELECT * FROM trailer_jobs WHERE state IN ('queued','approved') OR (state='retry_wait' AND next_attempt<=?) ORDER BY CASE WHEN state='approved' THEN 0 ELSE 1 END,updated LIMIT 1",(int(time.time()),)).fetchone()
+                    job=db.execute("SELECT * FROM trailer_jobs WHERE state='queued' OR (state='retry_wait' AND next_attempt<=?) ORDER BY updated LIMIT 1",(int(time.time()),)).fetchone()
                 if job:
-                    if job["state"]=="approved":self.publish_approved(job)
-                    else:self.process(job)
+                    self.process(job)
             except Exception as exc:
                 LOG.warning("Trailer worker: %s",type(exc).__name__)
                 self.bot.report_error("Treyler",exc)

@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-GENRES=("Komediya","Drama","Dahshat","Jangari")
+GENRES=("Komediya","Drama","Dahshat","Jangari","Fantastika")
 LANGS="en|ru|uz"
 API="https://www.wikidata.org/w/api.php"
 YEAR=re.compile(r"\b(19[0-9]{2}|20[0-3][0-9])\b")
@@ -51,7 +51,8 @@ def genres_from_labels(labels):
         ("Komediya",r"comed|комед|komedi"),
         ("Drama",r"drama|драм|melodrama"),
         ("Dahshat",r"horror|ужас|dahshat|qo.rqinch"),
-        ("Jangari",r"action|martial arts|бойев|боевик|jangari")]:
+        ("Jangari",r"action|martial arts|бойев|боевик|jangari"),
+        ("Fantastika",r"science fiction|sci-fi|fantasy|фантаст|фэнтези|fantastika")]:
         if re.search(pattern,g): out.append(name)
     return out
 

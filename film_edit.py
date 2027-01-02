@@ -1,6 +1,6 @@
 """Bounded, conservative advertisement detection for admin-supplied media.
 
-Only explicit commercial text is eligible; credits, studio marks, bare handles and
+Commercial text and the requested click TV corner overlay are eligible; credits, studio marks, bare handles and
 unrecognized images never trigger edits. Never remove ownership marks.
 """
 import csv
@@ -47,6 +47,11 @@ def read_regions(tsv, width, height, offset_y=0, full_height=None):
     def bounds(words):
         return (min(a[1] for a in words),min(a[2] for a in words),
                 max(a[1]+a[3] for a in words),max(a[2]+a[4] for a in words))
+    # Look for the specific small corner legend even if OCR splits it into blocks.
+    corner=[w for group in groups for w in group if w[1]+w[3]<=width*.19 and w[2]+w[4]+offset_y<=full_height*.16]
+    label="".join(w[0] for w in sorted(corner,key=lambda w:w[1])).casefold()
+    if re.search(r"cl[i1l]ck[.·_-]*tv",label):
+        out.append({"card":False,"box":(0.,0.,.15,.125),"text":"click tv"})
     combined=[]
     for i,left in enumerate(groups):
         x,y,r,b=bounds(left)
@@ -144,11 +149,15 @@ def scan(source,duration,tmp,db_path,progress=None):
     # locally verified run, not the entire duration based on a single frame.
     intervals=[]
     stamps=sorted({round(.7+(duration-1.4)*i/16,2) for i in range(17) if duration>1.4})
+    # Repeated instances across the film form a persistent small overlay.
+    hits=[t for t in stamps if any(r["text"]=="click tv" for r in (frame_at(t) or []))]
+    if len(hits)>=3 and hits[-1]-hits[0]>=duration*.45:
+        intervals.append((plan["trim"],duration,(0.,0.,.15,.125)))
     for t in stamps:
         if t<plan["trim"] or len(cache)>54:continue
         regions=frame_at(t) or []
         for region in regions:
-            if region["card"]:continue
+            if region["card"] or (region["text"]=="click tv" and intervals and intervals[0][1]==duration):continue
             end=min(duration-.1,t+1)
             if end<t+.3 or not any(same(region,b) for b in (frame_at(end) or [])):continue
             start=t

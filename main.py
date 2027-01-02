@@ -19,6 +19,7 @@ import urllib.error
 from urllib.parse import urlparse, quote
 from contextlib import contextmanager
 from movie_metadata import GENRES
+from kino_features import TAVSIYA, recommend, post_time
 
 LOG = logging.getLogger("kinozoneqr")
 CODE = re.compile(r"^[0-9]{5,8}$")
@@ -426,7 +427,7 @@ def keyboard(rows):
 
 
 def menu(admin=False):
-    rows=[["🔎 Kino kodi","📸 Instagram","💬 Yordam"]]
+    rows=[["🔎 Kino kodi",TAVSIYA],["📸 Instagram","💬 Yordam"]]
     if admin:
         rows.append(["⚙️ Admin ofis"])
     return keyboard(rows)
@@ -1069,7 +1070,7 @@ class Bot:
         if stage=="release_type":return self.menu_message(chat,"Turini tanlang.",reply_markup=keyboard([list(RELEASE_TYPES),["❌ Bekor qilish"]]))
         if stage=="episode_total":return self.menu_message(chat,"Qismlar sonini yozing (2–999).",reply_markup=keyboard([["❌ Bekor qilish"]]))
         if stage=="genre":return self.menu_message(chat,"Janrni tanlang.",reply_markup=keyboard([list(GENRES[:3]),list(GENRES[3:])+["❌ Bekor qilish"]]))
-        if stage=="trailer":return self.menu_message(chat,"Treyler yuboring yoki ⚡ Avtomatik treyler tugmasini bosing: kino tahrirlanadi, arxivga va Instagramga avtomatik joylanadi. Faqat tahrirlash va tarqatish huquqingiz bor videoni yuboring.",reply_markup=keyboard([["⚡ Avtomatik treyler"],["❌ Bekor qilish"]]))
+        if stage=="trailer":return self.menu_message(chat,"Treyler yuboring yoki ⚡ Avtomatik treyler tugmasini bosing: 3 ta variantdan birini tanlab, Instagramga hozir yoki belgilangan vaqtda joylaysiz. Faqat tahrirlash va tarqatish huquqingiz bor videoni yuboring.",reply_markup=keyboard([["⚡ Avtomatik treyler"],["❌ Bekor qilish"]]))
         return self.menu_message(chat,"1-qismni yuboring." if draft.get("release_type")=="series" else "To‘liq kinoni yoki mavjud kino kodini yuboring.",reply_markup=keyboard([["❌ Bekor qilish"]]))
 
     def video_media(self,msg):
@@ -1155,6 +1156,28 @@ class Bot:
             msg=callback.get("message") or {}
             chat=msg.get("chat",{}).get("id")
             data=callback.get("data","")
+            if data.startswith(("rec:","watch:","plan:","desc:","pick:")):
+                try:self.api.call("answerCallbackQuery",callback_query_id=callback["id"])
+                except APIError:pass
+                if not uid or uid!=chat:return
+                action,arg=data.split(":",1)
+                if action in ("rec","watch"):
+                    if not self.check_channel(uid,chat):return
+                    if action=="rec":return recommend(self,chat,data)
+                    if CODE.fullmatch(arg):return self.show(chat,arg)
+                    return
+                worker=self.auto_trailer
+                if uid not in self.admins or not worker:return
+                jid,_,number=arg.partition(":")
+                job=worker.waiting_job(jid,chat)
+                if not job:return self.say(chat,"Bu treyler allaqachon ko‘rib chiqilgan.")
+                if action=="pick" and number in ("1","2","3"):
+                    return worker.choose(job,int(number))
+                if not job["trailer_archive_message"]:return self.say(chat,"Avval treylerni tanlang.")
+                if action=="plan":
+                    return self.prompt(uid,chat,"schedule",f"📅 Kino {job['code']} · Instagram\nToshkent vaqti bilan sana va vaqtni yozing. Masalan, 25.12.2027 20:30",jid)
+                if action=="desc":return worker.describe(job)
+                return
             series_match=re.fullmatch(r"series_list:([0-9]{1,9})|series_add:([0-9]{5,8})",data)
             episode_match=re.fullmatch(r"(ep|eps|eps_page):([0-9]{5,8}):([0-9]{1,4})",data)
             if series_match or episode_match:
@@ -1303,6 +1326,12 @@ class Bot:
             self.pending.pop(uid,None)
             return self.office(chat,uid,"Bekor qilindi.") if admin and uid in self.office_users else self.home(chat,uid,"Bekor qilindi.")
         mode,value=self.pending.get(uid,("",""))
+        if admin and mode=="schedule":
+            try:ts=post_time(txt)
+            except ValueError:return self.say(chat,"Kelajakdagi sana va vaqtni kiriting. Format DD.MM.YYYY HH:MM")
+            self.pending.pop(uid,None)
+            ok=self.auto_trailer and self.auto_trailer.approval_action(value,uid,True,ts)
+            return self.office(chat,uid,"📅 Rejalashtirildi · "+txt if ok else "Treyler mavjud emas yoki allaqachon tasdiqlangan.")
         if admin and not mode and self.new_draft(uid) and (msg.get("video") or msg.get("document") or txt in GENRES or txt in LANGUAGES or txt in RELEASE_TYPES or txt=="⚡ Avtomatik treyler"):
             self.office_users.add(uid);mode="new_flow"
         if admin and uid==chat and not mode and not self.new_draft(uid) and self.auto_trailer:
@@ -1446,6 +1475,7 @@ class Bot:
             return self.support(uid,chat,txt)
         if not self.check_channel(uid,chat):
             return
+        if txt==TAVSIYA:return recommend(self,chat)
         if txt in {"1. 🔎 Kino kodi","1. 🔎 Kino kodi orqali izlash","🔎 Kino kodi"}:
             return self.menu_message(chat,"Kino kodini yuboring.")
         if CODE.fullmatch(txt):

@@ -61,6 +61,10 @@ class KinoTests(unittest.TestCase):
         self.message(1,"⚙️ Majburiy kanal")
         self.message(1,"@testchannel")
         self.message(2,"12345")
+        self.assertNotIn("obuna",str(self.api.calls[-1]))
+        self.message(1,"⚙️ Majburiy kanal")
+        self.message(1,"on")
+        self.message(2,"12345")
         self.assertIn("obuna",str(self.api.calls[-1]))
 
     def test_archive_and_movie_code(self):
@@ -161,7 +165,7 @@ class KinoTests(unittest.TestCase):
             self.assertEqual(rerender["style_variant"],1)
             self.assertEqual(rerender["trailer_file_id"],job["trailer_file_id"])
             self.assertEqual(rerender["post_started"],0)
-            db.execute("UPDATE trailer_jobs SET state='await_approval' WHERE id=?",(rerender["id"],))
+            db.execute("UPDATE trailer_jobs SET state='await_approval',trailer_archive_message=13 WHERE id=?",(rerender["id"],))
         self.assertFalse(self.bot.auto_trailer.approval_action(rerender["id"],2,True))
         self.assertTrue(self.bot.auto_trailer.approval_action(rerender["id"],1,True))
         self.assertFalse(self.bot.auto_trailer.approval_action(rerender["id"],1,True))
