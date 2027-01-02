@@ -1296,13 +1296,27 @@ class Bot:
             msg=cb.get("message") or update.get("message") or {}
             uid=(cb or msg).get("from",{}).get("id")
             if uid and msg.get("chat",{}).get("type")=="private" and uid==msg["chat"]["id"]:
-                start=(msg.get("text") or "").strip().partition(" ")[0].split("@")[0]=="/start"
-                required=self.pair.gate(uid,start and not cb)
-                if cb and (required or cb.get("data")=="pair_check"):
+                text=(msg.get("text") or "").strip() if not cb else ""
+                command,_,arg=text.partition(" ")
+                start=command.split("@")[0]=="/start"
+                check=cb.get("data")=="pair_check"
+                match=re.fullmatch(r"pair_check:([0-9]{5,8})",cb.get("data") or "")
+                check=check or bool(match)
+                code=match[1] if match else (arg.strip() if start else text)
+                if check or (start and arg=="pair"):
+                    required=asyncio.run(self.pair.checked_gate(uid,start,True))
+                else:
+                    required=self.pair.gate(uid,start)
+                if required and CODE.fullmatch(code) and "reply_markup" in required:
+                    required["reply_markup"]["inline_keyboard"][-1][0]["callback_data"]="pair_check:"+code
+                if cb and (required or check):
                     try:self.api.call("answerCallbackQuery",callback_query_id=cb["id"])
                     except APIError:pass
                 if required:return self.api.call("sendMessage",**required)
-                if cb.get("data")=="pair_check":return self.welcome(uid,uid)
+                if match:
+                    if self.check_channel(uid,uid):return self.show(uid,code)
+                    return
+                if check:return self.welcome(uid,uid)
         callback=update.get("callback_query")
         if callback:
             uid=callback.get("from",{}).get("id")
