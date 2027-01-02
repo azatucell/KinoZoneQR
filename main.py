@@ -17,6 +17,8 @@ import secrets
 import sqlite3
 import time
 import threading
+import asyncio
+from subscription_files import Pair
 import tempfile
 import subprocess
 from pathlib import Path
@@ -613,6 +615,18 @@ class Bot:
         self.trailer_lock = threading.Lock()
         self.auto_trailer = None
 
+    def setup_pair(self):
+        async def request(method,params):
+            return await asyncio.to_thread(self.api.call,method,**params)
+        self.pair=Pair(str(self.catalog.path)+".pair",0,self.admins.__contains__,request)
+        threading.Thread(target=asyncio.run,args=(self.pair.work(),),daemon=True).start()
+
+    def deliver(self,method,**params):
+        result=self.api.call(method,**params)
+        if hasattr(self,"pair"):
+            self.pair.delivered(method,params,result)
+        return result
+
     def check_channel(self, uid, chat):
         channel = self.catalog.setting("subscribe_channel")
         if uid in self.admins or not channel:
@@ -766,9 +780,9 @@ class Bot:
                 target=("@"+parts[0],int(parts[1]))
             try:
                 if target:
-                    self.api.call("copyMessage",chat_id=chat,from_chat_id=target[0],message_id=target[1],caption=title)
+                    self.deliver("copyMessage",chat_id=chat,from_chat_id=target[0],message_id=target[1],caption=title)
                 elif parsed.path.lower().endswith(".mp4"):
-                    self.api.call("sendVideo",chat_id=chat,video=url,caption=title)
+                    self.deliver("sendVideo",chat_id=chat,video=url,caption=title)
                 else:
                     self.say(chat,title,reply_markup={"inline_keyboard":[[{"text":"▶️ Tomosha qilish","url":url}]]})
             except APIError:
@@ -776,7 +790,7 @@ class Bot:
                     reply_markup={"inline_keyboard":[[{"text":"Havolani ochish","url":url}]]})
         else:
             method = "sendVideo" if item["kind"] == "video" else "sendDocument"
-            self.api.call(method, chat_id=chat, **{item["kind"]:item["payload"]}, caption=title)
+            self.deliver(method, chat_id=chat, **{item["kind"]:item["payload"]}, caption=title)
         self.catalog.viewed(code)
 
     def show_episode(self,chat,code,number):
@@ -795,7 +809,7 @@ class Bot:
         if i+1<len(numbers):nav.append({"text":f"{numbers[i+1]}-qism ▶️","callback_data":f"ep:{code}:{numbers[i+1]}"})
         buttons=([nav] if nav else [])+[[{"text":"📋 Barcha qismlar","callback_data":f"eps:{code}:0"}]]
         method="sendVideo" if row["kind"]=="video" else "sendDocument"
-        self.api.call(method,chat_id=chat,**{row["kind"]:row["payload"]},caption=text,reply_markup={"inline_keyboard":buttons})
+        self.deliver(method,chat_id=chat,**{row["kind"]:row["payload"]},caption=text,reply_markup={"inline_keyboard":buttons})
         self.catalog.viewed(code)
 
     def episode_panel(self,chat,code,page=0,mid=None):
@@ -1275,6 +1289,20 @@ class Bot:
             return self.office(chat,uid,f"✅ Savatga qo‘shildi\n🔑 Kino kodi: {code}")
 
     def handle(self, update):
+        if hasattr(self,"pair"):
+            if "my_chat_member" in update:
+                return self.pair.block(update["my_chat_member"])
+            cb=update.get("callback_query") or {}
+            msg=cb.get("message") or update.get("message") or {}
+            uid=(cb or msg).get("from",{}).get("id")
+            if uid and msg.get("chat",{}).get("type")=="private" and uid==msg["chat"]["id"]:
+                start=(msg.get("text") or "").strip().partition(" ")[0].split("@")[0]=="/start"
+                required=self.pair.gate(uid,start and not cb)
+                if cb and (required or cb.get("data")=="pair_check"):
+                    try:self.api.call("answerCallbackQuery",callback_query_id=cb["id"])
+                    except APIError:pass
+                if required:return self.api.call("sendMessage",**required)
+                if cb.get("data")=="pair_check":return self.welcome(uid,uid)
         callback=update.get("callback_query")
         if callback:
             uid=callback.get("from",{}).get("id")
@@ -1615,10 +1643,11 @@ def main():
         bot.instagram_comments = InstagramComments(bot)
         bot.instagram_comments.start()
     LOG.info("Bot started: @%s", me.get("username"))
+    if os.getenv("PAIR_SYNC_SECRET"):bot.setup_pair()
     offset = 0
     while True:
         try:
-            updates = api.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message","callback_query"])
+            updates = api.call("getUpdates", timeout=25, offset=offset, allowed_updates=["message","callback_query","my_chat_member"])
             q_pulse()
         except APIError as exc:
             # APIError text here is intentionally constructed by Telegram.call.
